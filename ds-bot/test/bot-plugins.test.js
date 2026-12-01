@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { createRuntime, defineBotPlugin, defineBrowserProvider } from '../index.js'
+import { CONTENT_HASH_LIMITS } from '../src/host/plugins/content-hash.js'
 import {
   createCatalogManager,
   parsePluginRegistry,
@@ -1797,4 +1798,114 @@ test('cold-catalog baseline upgrades across restart and setSlot rolls back conse
   assert.equal(rt2.state.plugins.consent['dsh:general-enabled-pkg']?.fingerprint, genFpBefore, 'consent rolled back on save failure')
   await rt2.pluginEndpoint('list', { refresh: true })
   assert.equal(generalBundle.enabled, true, 'enabled general bundle stays active after failed setSlot save')
+})
+
+test('setSlot upgrades approved oversized general bundle to ready while blocking unapproved or byte-drifted oversized trees (#2730)', async (t) => {
+  const pkgDir = mkdtempSync(join(tmpdir(), 'ds-bot-2730-oversized-slot-'))
+  writeFileSync(join(pkgDir, 'index.js'), 'export const v = 1\n')
+  writeFileSync(join(pkgDir, 'bundle.bin'), '')
+  truncateSync(join(pkgDir, 'bundle.bin'), CONTENT_HASH_LIMITS.maxBytes + 1)
+  t.after(() => rmSync(pkgDir, { recursive: true, force: true, maxRetries: 5 }))
+
+  const bundle = {
+    name: 'oversized-general-pkg',
+    version: '1.0.0',
+    source: `link:${pkgDir}`,
+    availability: 'profile',
+    installed: true,
+    enabled: true,
+    removable: true,
+  }
+  const fakePm = {
+    async listBundles() { return [{ ...bundle }] },
+    async setBundleEnabled(name, enabled) {
+      if (name === bundle.name) bundle.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({ services: { pluginManager: fakePm } })
+  t.after(stop)
+  await rt.load()
+  await rt.plugins.reconcileAll()
+  assert.equal(bundle.enabled, false, 'unapproved oversized general bundle starts disabled')
+
+  // 1. Explicitly approving the oversized general bundle records `allowOversized: true`
+  // on the unslotted consent record; assigning it to a slot upgrades the fingerprint,
+  // preserves `allowOversized: true`, and mounts the slot as `ready`.
+  const approved = await call('plugins-consent', { id: 'dsh:oversized-general-pkg' })
+  assert.equal(approved.ok, true)
+  assert.equal(bundle.enabled, true)
+  const unslottedFp = rt.state.plugins.consent['dsh:oversized-general-pkg']?.fingerprint
+  assert.ok(unslottedFp)
+  assert.equal(rt.state.plugins.consent['dsh:oversized-general-pkg']?.allowOversized, true)
+
+  const slotted = await call('plugins-slot-set', { slot: 'browser', id: 'dsh:oversized-general-pkg' })
+  assert.equal(slotted.ok, true, 'approved oversized general bundle upgrades cleanly on setSlot')
+  assert.equal(slotted.value.slots.browser.active, 'dsh:oversized-general-pkg')
+  assert.equal(slotted.value.slots.browser.status, 'ready')
+  const slottedItem = slotted.value.plugins.find(p => p.id === 'dsh:oversized-general-pkg')
+  assert.equal(slottedItem?.consentRequired, false)
+  assert.equal(rt.state.plugins.consent['dsh:oversized-general-pkg']?.allowOversized, true)
+  assert.notEqual(rt.state.plugins.consent['dsh:oversized-general-pkg']?.fingerprint, unslottedFp)
+  await rt.plugins.reconcileAll()
+  assert.equal(bundle.enabled, true)
+  assert.equal(rt.plugins.getSlotActiveId('browser'), 'dsh:oversized-general-pkg')
+
+  // Also verify upgrading from bare `dsh:<pkg>` oversized consent onto a custom slot entry
+  // when the bundle is currently disabled.
+  await call('plugins-slot-set', { slot: 'browser', id: 'builtin:readonly' })
+  const reapprovedGeneral = await call('plugins-consent', { id: 'dsh:oversized-general-pkg' })
+  assert.equal(reapprovedGeneral.ok, true)
+  bundle.enabled = false
+  rt.state.plugins.custom['custom:oversized-browser'] = {
+    id: 'custom:oversized-browser',
+    name: 'Oversized Browser',
+    slot: 'browser',
+    category: 'browser',
+    kind: 'dsh',
+    packageName: 'oversized-general-pkg',
+    install: { spec: `link:${pkgDir}`, packageName: 'oversized-general-pkg' },
+  }
+  await rt.save()
+  const customSlotted = await call('plugins-slot-set', { slot: 'browser', id: 'custom:oversized-browser' })
+  assert.equal(customSlotted.ok, true, 'bare dsh oversized approval upgrades onto disabled custom slot entry')
+  assert.equal(bundle.enabled, true)
+  assert.equal(customSlotted.value.slots.browser.active, 'custom:oversized-browser')
+  assert.equal(customSlotted.value.slots.browser.status, 'ready')
+  assert.equal(rt.state.plugins.consent['custom:oversized-browser']?.allowOversized, true)
+
+  // 2. Mutating a file inside the approved oversized bundle before `setSlot` still blocks
+  // with `consent-required` instead of carrying stale oversized consent across the slot switch.
+  delete rt.state.plugins.custom['custom:oversized-browser']
+  delete rt.state.plugins.consent['custom:oversized-browser']
+  await rt.save()
+  await call('plugins-slot-set', { slot: 'browser', id: 'builtin:readonly' })
+  const freshGeneralApproval = await call('plugins-consent', { id: 'dsh:oversized-general-pkg' })
+  assert.equal(freshGeneralApproval.ok, true)
+  assert.equal(bundle.enabled, true)
+
+  writeFileSync(join(pkgDir, 'index.js'), 'export const v = 2\n')
+  const driftedWhileEnabled = await call('plugins-slot-set', { slot: 'browser', id: 'dsh:oversized-general-pkg' })
+  assert.equal(driftedWhileEnabled.ok, true)
+  assert.equal(driftedWhileEnabled.value.slots.browser.active, 'builtin:readonly')
+  assert.equal(driftedWhileEnabled.value.slots.browser.desired, 'dsh:oversized-general-pkg')
+  assert.equal(driftedWhileEnabled.value.slots.browser.status, 'consent-required')
+  await rt.plugins.reconcileAll()
+  assert.equal(bundle.enabled, false, 'byte-drifted oversized bundle is disabled on reconcile')
+
+  await call('plugins-slot-set', { slot: 'browser', id: 'builtin:readonly' })
+  const driftedWhileDisabled = await call('plugins-slot-set', { slot: 'browser', id: 'dsh:oversized-general-pkg' })
+  assert.equal(driftedWhileDisabled.ok, false, 'disabled byte-drifted oversized bundle refuses setSlot enablement')
+  assert.match(driftedWhileDisabled.error.message, /changed since it was approved/i)
+  assert.equal(bundle.enabled, false)
+  assert.equal(rt.plugins.getSlotActiveId('browser'), 'builtin:readonly')
+
+  // 3. Unapproved oversized bundle still refuses setSlot with the oversized hash-limit gate.
+  delete rt.state.plugins.consent['dsh:oversized-general-pkg']
+  await rt.save()
+  const unapprovedSlot = await call('plugins-slot-set', { slot: 'browser', id: 'dsh:oversized-general-pkg' })
+  assert.equal(unapprovedSlot.ok, false)
+  assert.match(unapprovedSlot.error.message, /exceed the content hash limit/i)
+  assert.equal(bundle.enabled, false)
+  assert.equal(rt.plugins.getSlotActiveId('browser'), 'builtin:readonly')
 })

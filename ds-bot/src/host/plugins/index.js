@@ -898,10 +898,10 @@ function oversizedConsentMessage(hashError) {
   // then the kill list (absolute refusal, circuit breaker), then the consent fingerprint
   // (updated external plugins and oversized unhashed trees never run without explicit approval).
   // Returns null for clear-or-exempt activations, otherwise `{ blocked?, inputs, fingerprint?, consentState? }`.
-  async function activationSecurityCheck(targetId, spec) {
+  async function activationSecurityCheck(targetId, spec, { allowOversized: extraAllowOversized = false } = {}) {
     const store = pluginStore()
     const consentRecords = consentRecordsForTarget(store, targetId)
-    const allowOversized = consentRecords.some(r => Boolean(r?.allowOversized))
+    const allowOversized = extraAllowOversized || consentRecords.some(r => Boolean(r?.allowOversized))
     const inputs = await targetSecurityInputs(targetId, spec, { allowOversized })
     if (!inputs || inputs.kind === 'builtin') return null
     if (inputs.kind === 'invalid') {
@@ -2578,7 +2578,7 @@ function oversizedConsentMessage(hashError) {
         if (sourceConsent?.fingerprint) {
           const spec = securitySpecForTarget(id, { slot: cleanSlot }) ?? { activationKind: 'dsh', entry: catalogEntry, bundle, slot: cleanSlot }
           const slotInputs = await targetSecurityInputs(id, spec, { allowOversized: Boolean(sourceConsent.allowOversized) })
-          if (slotInputs && slotInputs.kind !== 'builtin' && slotInputs.kind !== 'invalid' && !slotInputs.hashError && !slotInputs.oversized) {
+          if (slotInputs && slotInputs.kind !== 'builtin' && slotInputs.kind !== 'invalid' && !slotInputs.hashError) {
             await killListStore.load()
             if (!killHitForInputs(id, slotInputs)) {
               const unslottedFp = consentFingerprint({ ...slotInputs, slot: null })
@@ -2610,7 +2610,9 @@ function oversizedConsentMessage(hashError) {
           version: bundle.version ?? null,
         })
         const spec = securitySpecForTarget(id, { slot: cleanSlot }) ?? { activationKind: 'dsh', entry: catalogEntry, bundle, slot: cleanSlot }
-        const rawGate = await activationSecurityCheck(id, spec)
+        const rawGate = await activationSecurityCheck(id, spec, {
+          allowOversized: Boolean(pendingConsentUpgrade?.next?.allowOversized),
+        })
         const gate = (rawGate?.blocked?.status === 'consent-required'
           && pendingConsentUpgrade
           && rawGate.fingerprint === pendingConsentUpgrade.next.fingerprint)
