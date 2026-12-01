@@ -1632,3 +1632,169 @@ test('slot fallback logs redacted diagnostics warning and surfaces unavailable e
   assert.equal(diag.ok, true)
   assert.match(String(diag.value ?? ''), /slot "browser" target "dsh:disabled-ext-browser" fell back to "builtin:readonly"/)
 })
+
+test('transient readOnly during native slot and general plugin mount marks signature readonly and recovers on sync (#2730)', async (t) => {
+  const { rt, stop } = startRuntime({
+    config: {
+      pluginFetch: async () => { throw new Error('offline') },
+    },
+  })
+  t.after(stop)
+  await rt.load()
+  await rt.pluginEndpoint('list', {})
+
+  let alreadyMountedDisposed = 0
+  const unregExisting = rt.plugins.registerNative(defineBotPlugin({
+    id: 'ext:already-active',
+    name: 'Already Active Helper',
+    category: 'tools',
+    toolPrefixes: ['aah_'],
+    mount(host) {
+      host.onDispose(() => { alreadyMountedDisposed += 1 })
+    },
+  }))
+  t.after(unregExisting)
+  await rt.pluginEndpoint('list', {})
+
+  let transientReadOnly = false
+  const origReadOnly = rt.readOnly.bind(rt)
+  rt.readOnly = () => (transientReadOnly ? 'The Bot team is open in another dsh' : origReadOnly())
+
+  let browserMounts = 0
+  let browserDisposed = 0
+  const unregBrowser = rt.plugins.registerNative(defineBotPlugin({
+    id: 'ext:native-browser',
+    name: 'Native Browser',
+    slot: 'browser',
+    category: 'browser',
+    toolPrefixes: ['nb_'],
+    async mount(host) {
+      browserMounts += 1
+      const attempt = browserMounts
+      host.onDispose(() => { if (attempt === 1) browserDisposed += 1 })
+      if (attempt === 1) transientReadOnly = true
+    },
+  }))
+  t.after(unregBrowser)
+
+  await rt.plugins.setSlot('browser', 'ext:native-browser')
+  assert.equal(browserMounts, 1)
+  assert.equal(browserDisposed, 1, 'native slot mount aborted during transient readOnly cleans up')
+  assert.equal(rt.plugins.getSlotActiveId('browser'), null, 'native slot stays unmounted while readOnly holds')
+  await rt.reconcilePlugins()
+  assert.equal(alreadyMountedDisposed >= 1, true, 'existing general plugin unmounted when readOnly hits')
+
+  transientReadOnly = false
+  await rt.onPluginsStoreSync()
+  assert.equal(browserMounts, 2, 'native slot remounts once readOnly clears without state.json mutation')
+  assert.equal(rt.plugins.getSlotActiveId('browser'), 'ext:native-browser')
+})
+
+test('cold-catalog baseline upgrades across restart and setSlot rolls back consent on save failure (#2730)', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-2730-cold-restart-'))
+  let ctx1
+  let ctx2
+  t.after(async () => {
+    await ctx1?.dispose()
+    await ctx2?.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 30 })
+  })
+
+  const browserBundle = {
+    name: 'offline-cat-browser',
+    official: false,
+    availability: 'profile',
+    version: '1.0.0',
+    enabled: true,
+    installed: true,
+    optional: false,
+    removable: true,
+    updatable: false,
+    rows: [],
+    overrides: [],
+  }
+  const generalBundle = {
+    name: 'general-enabled-pkg',
+    official: false,
+    availability: 'profile',
+    version: '1.0.0',
+    enabled: true,
+    installed: true,
+    optional: false,
+    removable: true,
+    updatable: false,
+    rows: [],
+    overrides: [],
+  }
+  const fakePm = {
+    async listBundles() { return [{ ...browserBundle }, { ...generalBundle }] },
+    async setBundleEnabled(name, enabled) {
+      if (name === browserBundle.name) browserBundle.enabled = enabled
+      if (name === generalBundle.name) generalBundle.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+
+  // 1. Offline first boot records `coldCatalog: true` baseline in persisted state.json.
+  ctx1 = fakeContext({ services: { pluginManager: fakePm } })
+  const rt1 = createRuntime(ctx1, {
+    home,
+    pluginFetch: async () => { throw new Error('offline on first boot') },
+  })
+  await rt1.load()
+  await rt1.pluginEndpoint('list', {})
+  assert.equal(rt1.state.plugins.consent['dsh:offline-cat-browser']?.coldCatalog, true)
+  const coldFp = rt1.state.plugins.consent['dsh:offline-cat-browser']?.fingerprint
+  const genFpBefore = rt1.state.plugins.consent['dsh:general-enabled-pkg']?.fingerprint
+  assert.ok(coldFp)
+  assert.ok(genFpBefore)
+  await rt1.save()
+  await ctx1.dispose()
+  ctx1 = undefined
+
+  // 2. Restart with catalog available declaring `slot: "browser"` on `dsh:offline-cat-browser`:
+  // persisted `coldCatalog` marker upgrades cleanly without disabling the bundle for drift.
+  ctx2 = fakeContext({ services: { pluginManager: fakePm } })
+  const rt2 = createRuntime(ctx2, {
+    home,
+    pluginFetch: async () => new Response(JSON.stringify({
+      schemaVersion: 1,
+      plugins: [{
+        id: 'dsh:offline-cat-browser',
+        name: 'Offline Cat Browser',
+        slot: 'browser',
+        category: 'browser',
+        kind: 'dsh',
+        packageName: 'offline-cat-browser',
+        toolPrefixes: ['ocb_'],
+        install: { spec: 'offline-cat-browser', packageName: 'offline-cat-browser' },
+      }],
+    }), { status: 200 }),
+  })
+  await rt2.load()
+  const view = await rt2.pluginEndpoint('list', { refresh: true })
+  assert.equal(browserBundle.enabled, true, 'cold-catalog browser bundle must not be disabled across restart')
+  const browserItem = view.plugins.find(p => p.id === 'dsh:offline-cat-browser')
+  assert.ok(browserItem)
+  assert.equal(browserItem.consentRequired, false)
+  assert.notEqual(rt2.state.plugins.consent['dsh:offline-cat-browser']?.fingerprint, coldFp, 'upgraded to slotted fingerprint')
+  assert.equal(rt2.state.plugins.consent['dsh:offline-cat-browser']?.coldCatalog, undefined, 'one-time coldCatalog marker cleared')
+
+  // 3. `setSlot` save failure rolls back `store.consent` so an enabled general bundle is not disabled for drift.
+  const origSave = rt2.save.bind(rt2)
+  let failSaveOnce = true
+  rt2.save = async (...args) => {
+    if (failSaveOnce) {
+      failSaveOnce = false
+      throw Object.assign(new Error('ENOSPC saving state.json'), { code: 'ENOSPC' })
+    }
+    return origSave(...args)
+  }
+  await assert.rejects(
+    () => rt2.plugins.setSlot('browser', 'dsh:general-enabled-pkg'),
+    /ENOSPC saving state\.json/,
+  )
+  assert.equal(rt2.state.plugins.consent['dsh:general-enabled-pkg']?.fingerprint, genFpBefore, 'consent rolled back on save failure')
+  await rt2.pluginEndpoint('list', { refresh: true })
+  assert.equal(generalBundle.enabled, true, 'enabled general bundle stays active after failed setSlot save')
+})
