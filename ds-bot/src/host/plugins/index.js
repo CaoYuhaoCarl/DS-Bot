@@ -234,6 +234,8 @@ export function install(rt) {
   let mcpPluginPromise = null
   let stopped = false
   let lastSyncSignature = null
+  let pendingSyncSignature = null
+  let syncSeq = 0
   let reconcileQueue = Promise.resolve()
 
   // Only read `pluginManager` through `ctx.get(...)`: real Cordis throws when accessing
@@ -1161,8 +1163,18 @@ function oversizedConsentMessage(hashError) {
 
   // Reconcile one exclusive slot (e.g. `browser`) to match desired target.
   async function reconcileSlotInner(slot, { allowFallback = true } = {}) {
-    if (stopped || isReadOnly()) return
     const mountKey = `slot:${slot}`
+    const abortSlotIfStoppedOrReadOnly = async () => {
+      if (!stopped && !isReadOnly()) return false
+      if (isReadOnly()) {
+        await unmountKey(mountKey)
+        runtimeStatus.delete(mountKey)
+        lastSyncSignature = 'readonly'
+        rt.reapplyToolMasks?.()
+      }
+      return true
+    }
+    if (await abortSlotIfStoppedOrReadOnly()) return
     const targetId = desiredSlotTarget(slot)
     const fallbackId = slotDefaults.get(slot) ?? null
     const catalogEntries = catalogManager.peek().entries
@@ -1172,7 +1184,7 @@ function oversizedConsentMessage(hashError) {
     const entry = targetId ? findKnownEntry(targetId, catalogEntries) : null
 
     const desired = await resolveSlotDesired(targetId, entry)
-    if (stopped || isReadOnly()) return
+    if (await abortSlotIfStoppedOrReadOnly()) return
 
     if (current && current.slotTargetId === targetId && currentStatus?.status === 'ready' && mountMatchesDesired(current, desired)) {
       // A running slot mount still answers to the circuit breaker: a freshly applied
@@ -1211,16 +1223,30 @@ function oversizedConsentMessage(hashError) {
     }
 
     await unmountKey(mountKey)
-    if (stopped || isReadOnly()) return
+    if (await abortSlotIfStoppedOrReadOnly()) return
 
     const activateFallback = async (statusInfo) => {
       runtimeStatus.set(mountKey, statusInfo)
-      if (allowFallback && fallbackId && fallbackId !== targetId && builtinPlugins.has(fallbackId)) {
+      const mountedFallback = allowFallback && fallbackId && fallbackId !== targetId && builtinPlugins.has(fallbackId)
+        ? fallbackId
+        : null
+      if (targetId && targetId !== fallbackId) {
+        const detail = statusInfo?.error ?? statusInfo?.restartReason ?? statusInfo?.status ?? 'unavailable'
+        rt.warn?.(
+          'ds-bot: slot "%s" target "%s" fell back to "%s" (%s): %s',
+          slot,
+          targetId,
+          mountedFallback ?? 'none',
+          statusInfo?.status ?? 'fallback',
+          detail,
+        )
+      }
+      if (mountedFallback) {
         try {
-          const fbMount = await mountNativeDescriptor(builtinPlugins.get(fallbackId), { slotTargetId: fallbackId })
+          const fbMount = await mountNativeDescriptor(builtinPlugins.get(mountedFallback), { slotTargetId: mountedFallback })
           if (fbMount) activeMounts.set(mountKey, fbMount)
         } catch (fbError) {
-          rt.warn?.('ds-bot: fallback plugin %s failed: %s', fallbackId, fbError?.message ?? fbError)
+          rt.warn?.('ds-bot: fallback plugin %s failed: %s', mountedFallback, fbError?.message ?? fbError)
         }
       }
       rt.reapplyToolMasks?.()
@@ -1291,6 +1317,9 @@ function oversizedConsentMessage(hashError) {
           }
           activeMounts.set(mountKey, mount)
           runtimeStatus.set(mountKey, { status: 'ready', activeId: targetId })
+        } else {
+          runtimeStatus.delete(mountKey)
+          if (isReadOnly()) lastSyncSignature = 'readonly'
         }
       } catch (error) {
         await activateFallback({ status: 'error', desiredId: targetId, error: redactError(rt, error) })
@@ -1423,7 +1452,10 @@ function oversizedConsentMessage(hashError) {
 
   // Reconcile all non-slot custom/catalog MCP & native plugins that are enabled.
   async function reconcileGeneralPluginsInner() {
-    if (stopped || isReadOnly()) return
+    if (stopped || isReadOnly()) {
+      if (isReadOnly()) lastSyncSignature = 'readonly'
+      return
+    }
     const store = pluginStore()
     const catalogEntries = catalogManager.peek().entries
     const desiredActive = new Set()
@@ -1462,7 +1494,11 @@ function oversizedConsentMessage(hashError) {
         }
         if (needRemount) {
           await unmountKey(mountKey)
-          if (stopped || isReadOnly()) return
+          if (stopped || isReadOnly()) {
+            runtimeStatus.delete(mountKey)
+            if (isReadOnly()) lastSyncSignature = 'readonly'
+            return
+          }
           try {
             const mount = await mountMcpEntry(entry)
             if (mount) {
@@ -1473,6 +1509,9 @@ function oversizedConsentMessage(hashError) {
               }
               activeMounts.set(mountKey, mount)
               runtimeStatus.set(mountKey, { status: 'ready' })
+            } else {
+              runtimeStatus.delete(mountKey)
+              if (isReadOnly()) lastSyncSignature = 'readonly'
             }
           } catch (error) {
             runtimeStatus.set(mountKey, { status: 'error', error: redactError(rt, error) })
@@ -1513,7 +1552,11 @@ function oversizedConsentMessage(hashError) {
           if (!drifted) continue
         }
         if (existing) await unmountKey(mountKey)
-        if (stopped || isReadOnly()) return
+        if (stopped || isReadOnly()) {
+          runtimeStatus.delete(mountKey)
+          if (isReadOnly()) lastSyncSignature = 'readonly'
+          return
+        }
         const gate = await activationSecurityCheck(id, { activationKind: 'provider', descriptor: desc })
         if (gate?.blocked) {
           runtimeStatus.set(mountKey, { status: gate.blocked.status, error: gate.blocked.error })
@@ -1554,6 +1597,7 @@ function oversizedConsentMessage(hashError) {
   // disabled is never re-enabled implicitly.
   const enforcementDisabled = new Set()
   const enforcementWarned = new Set()
+  const coldCatalogBaselines = new Set()
 
   // Catalog/custom/snapshot entry ids whose dsh install resolves to this package.
   // Consent keys are per activation target; every candidate key is consulted because
@@ -1698,6 +1742,19 @@ function oversizedConsentMessage(hashError) {
         fingerprint: (unverifiableError || oversizedError) ? null : consentFingerprint(inputs),
         kill: unverifiableError ? null : killHitForInputs(key, inputs),
       }))
+      if ((catalogManager.peek().fetchedAt ?? 0) > 0) {
+        for (const { key, inputs, fingerprint: fp } of evaluated) {
+          if (!coldCatalogBaselines.delete(key) || !fp || !inputs?.slot) continue
+          const existingConsent = own(store.consent, key)
+          if (!existingConsent?.fingerprint) continue
+          const unslottedFp = consentFingerprint({ ...inputs, slot: null })
+          if (evaluateConsent(existingConsent, unslottedFp).state === 'granted') {
+            store.consent[key] = { ...existingConsent, fingerprint: fp }
+            lastSyncSignature = fingerprint(store)
+            if (!isReadOnly()) void rt.save().catch(() => {})
+          }
+        }
+      }
       const killHit = evaluated.map(e => e.kill).find(Boolean) ?? null
       const states = evaluated.map(({ key, fingerprint: fp }) => ({
         key,
@@ -1763,7 +1820,10 @@ function oversizedConsentMessage(hashError) {
       }
       const bareKey = `dsh:${bundle.name}`
       const bareState = states.find(s => s.key === bareKey)
-      if (bareState?.fingerprint && bareState.state === 'baseline' && !states.some(s => s.state === 'granted' || s.state === 'required')) {
+      if (bundle.enabled && bareState?.fingerprint && bareState.state === 'baseline' && !states.some(s => s.state === 'granted' || s.state === 'required')) {
+        if ((catalogManager.peek().fetchedAt ?? 0) === 0 && !findKnownEntry(bareKey, catalogEntries)) {
+          coldCatalogBaselines.add(bareKey)
+        }
         recordConsentBaseline(bareKey, bareState.fingerprint, 'baseline')
       }
       // Auto-re-enable only what enforcement itself disabled this session, once its
@@ -1795,7 +1855,16 @@ function oversizedConsentMessage(hashError) {
   }
 
   function enqueueReconcile(fn) {
-    reconcileQueue = reconcileQueue.then(fn, fn).catch(error => {
+    reconcileQueue = reconcileQueue.then(async () => {
+      const before = JSON.stringify(summaryView())
+      try {
+        await fn()
+      } finally {
+        if (!stopped && JSON.stringify(summaryView()) !== before) {
+          rt.notifyLive?.()
+        }
+      }
+    }).catch(error => {
       rt.warn?.('ds-bot: plugin reconcile failed: %s', error?.message ?? error)
     })
     return reconcileQueue
@@ -1815,32 +1884,52 @@ function oversizedConsentMessage(hashError) {
       if (stopped) return
       if (isReadOnly()) {
         await unmountAll()
+        lastSyncSignature = 'readonly'
         return
       }
       const [, snapshot] = await Promise.all([refreshBundles(), catalogManager.hydrate(), killListStore.load()])
-      // Kill state lands before any activation gate evaluates, inside the same pass —
-      // record both the kill-list generation and the installed catalog-inputs signature
-      // so later view reads know whether newer kills or catalog changes need reconcile.
+      if (stopped) return
+      if (isReadOnly()) {
+        await unmountAll()
+        lastSyncSignature = 'readonly'
+        return
+      }
+      // Kill state lands before any activation gate evaluates, inside the same pass -
+      // commit both the kill-list generation and the installed catalog-inputs signature
+      // once the writable pass finishes so read-only aborts never poison future checks.
       await applyCatalogKillLists(snapshot)
       const reconciledKillGen = killListGeneration
-      lastReconciledCatalogInputsSig = installedCatalogInputsSignature(catalogManager.peek().entries)
+      const reconciledCatalogSig = installedCatalogInputsSignature(catalogManager.peek().entries)
       const slots = new Set([...slotDefaults.keys(), ...Object.keys(pluginStore().slots)])
       for (const slot of slots) await reconcileSlotInner(slot)
       await reconcileGeneralPluginsInner()
+      if (stopped) return
+      if (isReadOnly()) {
+        await unmountAll()
+        lastSyncSignature = 'readonly'
+        return
+      }
       await enforceBundleGateAlignment()
+      lastReconciledCatalogInputsSig = reconciledCatalogSig
       lastReconciledKillGen = Math.max(lastReconciledKillGen, reconciledKillGen)
+      lastSyncSignature = fingerprint(pluginStore())
     })
   }
 
   // Called by store.js `notifyStoreSync`: avoids running on every `/api/bot` state poll by
   // only reconciling when the host read-only status or `state.plugins` config actually changes.
+  // Commit `lastSyncSignature` inside `reconcileAll` instead of optimistically ahead of it,
+  // so a transient `isReadOnly()` abort mid-mount never masks recovery once writable again.
   function onPluginsStoreSync() {
     if (stopped) return undefined
-    const ro = isReadOnly()
-    const sig = ro ? 'readonly' : fingerprint(pluginStore())
-    if (sig === lastSyncSignature) return undefined
-    lastSyncSignature = sig
-    return reconcileAll()
+    const sig = isReadOnly() ? 'readonly' : fingerprint(pluginStore())
+    if (sig === lastSyncSignature && pendingSyncSignature === null) return undefined
+    if (sig === pendingSyncSignature) return reconcileQueue
+    pendingSyncSignature = sig
+    const seq = ++syncSeq
+    return reconcileAll().finally(() => {
+      if (syncSeq === seq) pendingSyncSignature = null
+    })
   }
 
   // Compute tool denial rules for a Bot:
@@ -1976,6 +2065,10 @@ function oversizedConsentMessage(hashError) {
 
   // Build the unified list of all plugins (built-ins + catalog + custom + installed DSH bundles + standalone native providers).
   async function buildPluginsView({ refreshCatalog = false, signal } = {}) {
+    if (rt.hasLoaded?.() && !stopped && (lastSyncSignature === null || (!isReadOnly() && lastSyncSignature === 'readonly'))) {
+      void onPluginsStoreSync()
+    }
+    await reconcileQueue.catch(() => {})
     const store = pluginStore()
     const [bundles, catalogSnapshot] = await Promise.all([
       refreshBundles(),
@@ -2123,6 +2216,7 @@ function oversizedConsentMessage(hashError) {
         const active = slot ? activeSlotTarget(slot) === entry.id : activeMounts.has(mountKey)
         const desired = slot ? slotDesired(slot) === entry.id : own(store.enabled, entry.id) === true
         const failed = desired && stat?.status === 'error'
+        const unavailable = desired && stat?.status === 'unavailable'
         items.push({
           id: entry.id,
           name: entry.name,
@@ -2136,8 +2230,8 @@ function oversizedConsentMessage(hashError) {
           enabled: active,
           active,
           desired: Boolean(desired),
-          status: active ? 'ready' : failed ? 'error' : 'inactive',
-          error: failed ? stat.error : null,
+          status: active ? 'ready' : failed ? 'error' : unavailable ? 'unavailable' : 'inactive',
+          error: (failed || unavailable) ? (stat.error ?? null) : null,
           restartReason: null,
           builtin: false,
           custom: Boolean(entry.custom),
@@ -2179,10 +2273,11 @@ function oversizedConsentMessage(hashError) {
         ? (activeSlotTarget(slot) === entry.id || (nativeBacking && activeSlotTarget(slot) === nativeBacking.id))
         : Boolean(installed && (bundle?.enabled || activeMounts.has(`plugin:${nativeBacking?.id}`)))
       const desired = slot ? slotDesired(slot) === entry.id : Boolean(bundle?.enabled)
+      const desiredFailed = desired && (stat?.status === 'error' || stat?.status === 'unavailable')
       const status = pending
         ? 'restart-required'
         : active ? 'ready'
-          : (desired && stat?.status === 'error' ? 'error' : (installed ? 'inactive' : 'unavailable'))
+          : (desiredFailed ? stat.status : (installed ? 'inactive' : 'unavailable'))
 
       items.push({
         id: entry.id,
@@ -2198,7 +2293,7 @@ function oversizedConsentMessage(hashError) {
         active,
         desired,
         status,
-        error: desired && stat?.status === 'error' ? stat.error : (bundle?.error?.diagnostic ?? null),
+        error: desiredFailed && stat.error ? stat.error : (bundle?.error?.diagnostic ?? null),
         restartReason: pending?.reason ?? null,
         builtin: false,
         custom: Boolean(entry.custom),
@@ -2238,6 +2333,7 @@ function oversizedConsentMessage(hashError) {
       const stat = slot
         ? (blockedStatInfo(slotEntryStatC) ? slotEntryStatC : (blockedStatInfo(ownStatC) ? ownStatC : (slotEntryStatC ?? ownStatC)))
         : ownStatC
+      const providerFailed = desired && (stat?.status === 'error' || stat?.status === 'unavailable')
       items.push({
         id: desc.id,
         name: desc.name,
@@ -2251,8 +2347,8 @@ function oversizedConsentMessage(hashError) {
         enabled: active,
         active,
         desired,
-        status: active ? 'ready' : (desired && stat?.status === 'error' ? 'error' : 'inactive'),
-        error: desired && stat?.status === 'error' ? stat.error : null,
+        status: active ? 'ready' : (providerFailed ? stat.status : 'inactive'),
+        error: providerFailed ? (stat.error ?? null) : null,
         restartReason: null,
         builtin: false,
         custom: false,
@@ -2425,6 +2521,24 @@ function oversizedConsentMessage(hashError) {
           ? cachedBundles.get(nativeDescriptor.packageName)
           : cachedBundles.get(id.slice('dsh:'.length)))
       nextDshPkg = bundle?.name ?? catalogEntry?.install?.packageName ?? catalogEntry?.packageName ?? nativeDescriptor?.packageName ?? id.slice('dsh:'.length)
+      if (bundle) {
+        const consentKey = canonicalSlotTarget(id)
+        const existingConsent = own(store.consent, consentKey)
+        if (existingConsent?.fingerprint) {
+          const spec = securitySpecForTarget(id, { slot: cleanSlot }) ?? { activationKind: 'dsh', entry: catalogEntry, bundle, slot: cleanSlot }
+          const slotInputs = await targetSecurityInputs(id, spec, { allowOversized: Boolean(existingConsent.allowOversized) })
+          if (slotInputs && slotInputs.kind !== 'builtin' && slotInputs.kind !== 'invalid' && !slotInputs.hashError) {
+            const unslottedFp = consentFingerprint({ ...slotInputs, slot: null })
+            if (evaluateConsent(existingConsent, unslottedFp).state === 'granted') {
+              store.consent[consentKey] = {
+                ...existingConsent,
+                fingerprint: consentFingerprint(slotInputs),
+                grantedAt: new Date().toISOString(),
+              }
+            }
+          }
+        }
+      }
       if (bundle && !bundle.enabled && typeof pluginManager().setBundleEnabled === 'function') {
         // The full activation gate rules before enablement starts the bundle's code:
         // the kill list first, then consent. A drifted or unverifiable bundle must
@@ -3331,10 +3445,18 @@ function oversizedConsentMessage(hashError) {
     ctx.provide('dsBotBrowser', dsBotBrowserService)
   }
 
-  ctx.effect(() => async () => {
-    stopped = true
-    await reconcileQueue.catch(() => {})
-    await unmountAll()
+  ctx.effect(() => {
+    // `memory.install` triggers `rt.load()` -> `notifyStoreSync()` earlier in `MODULES`,
+    // before `plugins` and `browserPlugins` register. Queue the initial sync after the
+    // synchronous `createRuntime()` module loop finishes and `rt.load()` settles.
+    queueMicrotask(() => {
+      if (!stopped) void Promise.resolve(rt.load?.()).then(() => onPluginsStoreSync(), () => {})
+    })
+    return async () => {
+      stopped = true
+      await reconcileQueue.catch(() => {})
+      await unmountAll()
+    }
   }, 'ds-bot: plugins')
 
   rt.plugins = {

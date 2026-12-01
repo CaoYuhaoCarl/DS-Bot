@@ -1444,3 +1444,191 @@ test('plugins-list surfaces readable error text for real DSH incompatible-versio
   assert.ok(item, 'installed incompatible bundle must remain visible in plugins-list')
   assert.match(item.error ?? '', /Incompatible with DSH 0\.2\.2-rc\.5: community-old-tool@0\.9\.0 requires engines\.dsh 0\.2\.2-rc\.1/)
 })
+
+test('saved browser MCP slot and builtin:refs survive startup and HMR reload without manual reconcilePlugins (#2730)', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-2730-hmr-'))
+  const fakeLoader = { async import() { return { apply() {} } } }
+  let ctx1
+  let ctx2
+  let ctx3
+  t.after(async () => {
+    await ctx3?.dispose()
+    await ctx2?.dispose()
+    await ctx1?.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+  })
+
+  // 1. Activate chrome-devtools-mcp in runtime 1.
+  let disposed1 = 0
+  ctx1 = fakeContext({ services: { loader: fakeLoader } })
+  ctx1.plugin = () => ({
+    async await() {},
+    async dispose() { disposed1 += 1 },
+  })
+  const rt1 = createRuntime(ctx1, {
+    home,
+    mcpCommandProbe: bin => bin.startsWith('npx'),
+    pluginFetch: async () => { throw new Error('offline') },
+  })
+  await rt1.load()
+  await rt1.plugins.setSlot('browser', 'mcp:chrome-devtools-mcp')
+  assert.equal(rt1.plugins.getSlotActiveId('browser'), 'mcp:chrome-devtools-mcp')
+
+  // 2. Simulate in-place DSH HMR reload: old runtime disposes (npx exit 0), new runtime boots
+  // without any caller invoking `rt.reconcilePlugins()`.
+  await ctx1.dispose()
+  assert.equal(disposed1, 1, 'old MCP fiber disposes cleanly on HMR reload')
+
+  let releaseStartupMount
+  const startupGate = new Promise((resolve) => { releaseStartupMount = resolve })
+  const mounted2 = []
+  ctx2 = fakeContext({ services: { loader: fakeLoader } })
+  ctx2.plugin = (_plugin, cfg) => {
+    mounted2.push(cfg)
+    return {
+      async await() { await startupGate },
+      async dispose() {},
+    }
+  }
+  const rt2 = createRuntime(ctx2, {
+    home,
+    mcpCommandProbe: bin => bin.startsWith('npx'),
+    pluginFetch: async () => { throw new Error('offline') },
+  })
+  await rt2.load()
+
+  // Opening Settings -> Plugins while the MCP child is still spawning waits for the
+  // in-flight startup reconcile instead of flashing a stale builtin:readonly active state.
+  const pendingView = rt2.pluginEndpoint('list', {})
+  setTimeout(() => releaseStartupMount(), 15)
+  const view2 = await pendingView
+  assert.equal(mounted2.length, 1)
+  assert.ok(mounted2[0].args.some(arg => String(arg).includes('chrome-devtools-mcp')))
+  assert.equal(rt2.plugins.getSlotActiveId('browser'), 'mcp:chrome-devtools-mcp')
+  assert.equal(rt2.pluginsSummary().slots.browser.active, 'mcp:chrome-devtools-mcp')
+  assert.equal(view2.slots.browser.active, 'mcp:chrome-devtools-mcp')
+  assert.equal(view2.slots.browser.status, 'ready')
+
+  // 3. Built-in non-default browser slots (`builtin:refs`) pre-mount synchronously on boot.
+  await rt2.plugins.setSlot('browser', 'builtin:refs')
+  await ctx2.dispose()
+  ctx3 = fakeContext({ services: { loader: fakeLoader } })
+  const rt3 = createRuntime(ctx3, {
+    home,
+    pluginFetch: async () => { throw new Error('offline') },
+  })
+  assert.equal(rt3.plugins.getSlotActiveId('browser'), 'builtin:refs')
+  assert.equal(rt3.teamTools.some(tool => tool.name === 'browser_open'), true)
+})
+
+test('transient readOnly abort during MCP slot mount never poisons lastSyncSignature and remounts on recovery (#2730)', async (t) => {
+  const fakeLoader = { async import() { return { apply() {} } } }
+  const { ctx, rt, stop } = startRuntime({
+    config: { mcpCommandProbe: bin => bin.startsWith('npx') },
+    services: { loader: fakeLoader },
+  })
+  t.after(stop)
+
+  let transientReadOnly = false
+  const origReadOnly = rt.readOnly.bind(rt)
+  rt.readOnly = () => (transientReadOnly ? 'The Bot team is open in another dsh' : origReadOnly())
+
+  let mountAttempts = 0
+  let disposedTransient = 0
+  ctx.plugin = () => {
+    mountAttempts += 1
+    const attempt = mountAttempts
+    return {
+      async await() {
+        if (attempt === 1) {
+          // Simulate transient lock contention arriving while MCP startup is awaiting.
+          transientReadOnly = true
+        }
+      },
+      async dispose() {
+        if (attempt === 1) disposedTransient += 1
+      },
+    }
+  }
+
+  await rt.load()
+  await rt.plugins.setSlot('browser', 'mcp:chrome-devtools-mcp')
+  assert.equal(mountAttempts, 1)
+  assert.equal(disposedTransient, 1)
+  assert.equal(rt.plugins.getSlotActiveId('browser'), null, 'slot stays unmounted while readOnly holds')
+
+  // Lock contention clears with unchanged state.json; `onPluginsStoreSync()` must NOT
+  // short-circuit on a stale writable signature and must remount `mcp:chrome-devtools-mcp`.
+  transientReadOnly = false
+  await rt.onPluginsStoreSync()
+  assert.equal(mountAttempts, 2)
+  assert.equal(rt.plugins.getSlotActiveId('browser'), 'mcp:chrome-devtools-mcp')
+  assert.equal(rt.pluginsSummary().slots.browser.active, 'mcp:chrome-devtools-mcp')
+})
+
+test('slot fallback logs redacted diagnostics warning and surfaces unavailable error on desired plugin item (#2730)', async (t) => {
+  const bundles = [{
+    name: 'disabled-ext-browser',
+    official: false,
+    availability: 'profile',
+    version: '1.0.0',
+    enabled: false,
+    installed: true,
+    optional: false,
+    removable: true,
+    updatable: false,
+    rows: [],
+    overrides: [],
+  }]
+  const fakePm = {
+    async listBundles() { return bundles.map(b => ({ ...b })) },
+  }
+  const { rt, call, stop } = startRuntime({
+    state: {
+      version: 1,
+      mainBotIds: [],
+      revision: 1,
+      bots: {},
+      rooms: {},
+      plugins: {
+        slots: { browser: 'dsh:disabled-ext-browser' },
+        enabled: {},
+        offFor: {},
+        custom: {
+          'dsh:disabled-ext-browser': {
+            id: 'dsh:disabled-ext-browser',
+            name: 'Disabled Ext Browser',
+            slot: 'browser',
+            category: 'browser',
+            kind: 'dsh',
+            packageName: 'disabled-ext-browser',
+            toolPrefixes: ['dext_'],
+            install: { spec: 'disabled-ext-browser', packageName: 'disabled-ext-browser' },
+          },
+        },
+        sources: [],
+        knownPrefixes: {},
+        snapshots: {},
+        consent: {},
+      },
+    },
+    services: {
+      pluginManager: fakePm,
+    },
+  })
+  t.after(stop)
+  await rt.load()
+
+  const listed = await call('plugins-list', {})
+  assert.equal(listed.ok, true)
+  assert.equal(listed.value.slots.browser.active, 'builtin:readonly')
+  assert.equal(listed.value.slots.browser.desired, 'dsh:disabled-ext-browser')
+  assert.equal(listed.value.slots.browser.status, 'unavailable')
+  const item = listed.value.plugins.find(p => p.id === 'dsh:disabled-ext-browser')
+  assert.ok(item)
+  assert.equal(item.status, 'unavailable')
+  assert.match(item.error ?? '', /disabled in Engine plugins/)
+  const diag = await call('diagnostics-log', {})
+  assert.equal(diag.ok, true)
+  assert.match(String(diag.value ?? ''), /slot "browser" target "dsh:disabled-ext-browser" fell back to "builtin:readonly"/)
+})
