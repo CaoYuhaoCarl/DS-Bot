@@ -2645,13 +2645,16 @@ test('Antigravity resumes an idle Bot with its current MCP tools while its peer 
   const resumed = adapter.live.get('admin').engineSession
   assert.equal(resumed.resumed, true)
   assert.notEqual(resumed._worker.child, peerChild)
+  assert.equal(resumed._worker.dedicated, true)
+  await callTool('peer', 'message_bot')
+  assert.equal(adapter.live.get('peer').engineSession, peerSession)
+  assert.equal(peerSession._worker.child, peerChild)
+  await adapter.closeLive(adapter.live.get('peer'), { idle: true })
+  assert.equal(adapter.engines.get('local-antigravity').activeWorker(), undefined, 'ephemeral side requests must not reuse a dedicated MCP-resume worker')
   await Promise.all([
     once(resumed._worker.child, 'exit', { signal: AbortSignal.timeout(5_000) }),
     adapter.closeSession('admin'),
   ])
-  await callTool('peer', 'message_bot')
-  assert.equal(adapter.live.get('peer').engineSession, peerSession)
-  assert.equal(peerSession._worker.child, peerChild)
 })
 
 test('cwdPerProcess isolates ACP child cwd per folder, shares within a folder, and closes probe workers', async (t) => {
@@ -2744,7 +2747,7 @@ test('ownToolCall auto-approves generic mcp__dsbot__ and dsbot: calls without le
   const adapter = makeAdapter()
   t.after(() => adapter.dispose())
 
-  for (const trigger of ['generic-mcp-team', 'generic-mcp-team-colon']) {
+  for (const trigger of ['generic-mcp-team', 'generic-mcp-team-colon', 'generic-mcp-team-colon-alias', 'generic-mcp-team-call-alias', 'generic-mcp-team-meta-alias']) {
     const step1 = await collect(adapter.stream(options(`team-${trigger}`, [user('m1', trigger)])))
     assert.equal(step1.calls[0]?.name, 'message_bot', JSON.stringify(step1))
     const step2 = await collect(adapter.stream(options(`team-${trigger}`, [
@@ -2754,7 +2757,7 @@ test('ownToolCall auto-approves generic mcp__dsbot__ and dsbot: calls without le
     assert.match(step2.text, /allowed via allow_once; tool said: delivered/)
   }
 
-  for (const trigger of ['generic-mcp-other-github', 'generic-mcp-other-prefix']) {
+  for (const trigger of ['generic-mcp-other-github', 'generic-mcp-other-prefix', 'generic-mcp-other-bad-alias']) {
     const asked = await collect(adapter.stream(options(`other-${trigger}`, [user('m1', trigger)])))
     assert.equal(asked.calls[0]?.name, 'approve_agent_action', JSON.stringify(asked))
   }
