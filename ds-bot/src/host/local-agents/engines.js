@@ -104,6 +104,7 @@ const CLIS = {
     // is still fetching its catalog (#2145), so the probe merges both sources.
     modelsArgs: ['models'],
     cwdPerProcess: true,
+    freshWorkerOnMcpResume: true,
     modes: {
       'read-only': ['default'],
       'workspace-write': ['accept-edits'],

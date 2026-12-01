@@ -73,8 +73,8 @@ export class AcpEngine {
     this.listed = this.catalog.listed
     // The commands each agent session lists, by the agent's session id.
     this.commands = new Map()
-    // For CLIs whose commands follow their process cwd (`cwdPerProcess`): one
-    // worker AcpEngine per resolved workspace folder.
+    // Shared workers use the resolved workspace folder as their key. A resume
+    // that requires a fresh process gets its own key for the child's lifetime.
     this.workers = new Map()
     this.sessionWorkers = new Map()
     this.pendingOpens = new Map()
@@ -466,10 +466,15 @@ export class AcpEngine {
   async openInWorker(dshSessionId, openArgs) {
     const ephemeral = openArgs.ephemeral === true
     const existing = ephemeral ? this.activeWorker() : undefined
-    const key = openArgs.cwd ? resolve(openArgs.cwd) : ''
+    const cwd = openArgs.cwd ? resolve(openArgs.cwd) : ''
+    // A warm agy process can retain the old MCP catalog on session/load (#2786).
+    // Load the saved conversation in a fresh child while its peers keep running.
+    const dedicated = this.engine.freshWorkerOnMcpResume === true && !ephemeral
+      && openArgs.resumeId !== undefined && openArgs.mcp !== undefined
+    const key = dedicated ? Symbol(dshSessionId) : cwd
     let worker = existing ?? this.workers.get(key)
     if (worker === undefined) {
-      worker = this.spawnWorker(key)
+      worker = this.spawnWorker(cwd)
       this.workers.set(key, worker)
     }
     const openToken = { forgotten: false }
@@ -495,7 +500,7 @@ export class AcpEngine {
         ? this.uncommitSession(prevWorker, dshSessionId, { forget: true })
         : undefined
       worker.committed.set(dshSessionId, { session, ephemeral })
-      if (!ephemeral) worker.keepWarm = true
+      if (!ephemeral && !dedicated) worker.keepWarm = true
       session._worker = worker
       this.sessionWorkers.set(dshSessionId, worker)
       this.caps.image = worker.caps.image

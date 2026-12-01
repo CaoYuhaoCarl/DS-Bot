@@ -70,6 +70,7 @@ const stateFile = process.argv.find(arg => arg.startsWith('--state-file='))?.sli
 const omitMcpCaps = process.argv.includes('--omit-mcp-caps')
 const rejectHttpMcp = process.argv.includes('--reject-http-mcp')
 const rejectMcp = process.argv.includes('--reject-mcp')
+const retainLoadedGoalTool = process.argv.includes('--retain-loaded-goal-tool')
 const noHttpMcp = process.argv.includes('--no-http-mcp')
 const failFirstInit = process.argv.includes('--fail-first-init')
 const failLoad = process.argv.includes('--fail-load')
@@ -411,11 +412,15 @@ async function runPrompt(session, prompt, requestId) {
     return
   }
   if (text.includes('call-tool') || text.includes('two-calls')) {
-    const server = session.mcp
-    update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 't1', title: 'mcp dsbot message_bot', kind: 'other', status: 'in_progress', _meta: { serverName: 'dsbot' } })
+    const tool = text.includes('call-tool group_goal') ? 'group_goal' : 'message_bot'
+    const server = tool === 'group_goal' ? session.previousGoalMcp ?? session.mcp : session.mcp
+    update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 't1', title: `mcp dsbot ${tool}`, kind: 'other', status: 'in_progress', _meta: { serverName: 'dsbot' } })
     try {
       const calls = text.includes('two-calls') ? 2 : 1
-      const results = await Promise.all([...Array(calls)].map((_, i) => mcpCall(server, 'message_bot', { to: 'Chief', message: `hi ${i}` })))
+      const results = await Promise.all([...Array(calls)].map((_, i) => {
+        const args = tool === 'group_goal' ? { action: 'show' } : { to: 'Chief', message: `hi ${i}` }
+        return mcpCall(server, tool, args)
+      }))
       finish(`tool said: ${results.map(result => (result.content ?? []).map(block => block.text).join('')).join(' | ')}`)
     } catch (error) {
       finish(`tool failed: ${error.message}`)
@@ -529,6 +534,8 @@ process.stdin.on('data', (chunk) => {
         // Bare on purpose: some agents list no modes on load (cursor-agent does).
         if (session === undefined) { session = { id: params.sessionId, mcp: undefined, mode: MODES[0], thoughtLevel: 'medium', ...(legacyModels ? { model: 'legacy-std' } : {}) }; sessions.set(session.id, session) }
         if (opencodeWorkspace !== undefined) session.workspace = params.cwd === opencodeWorkspace
+        // A process that saw this session before may retain a stale registration for one tool (#2786).
+        if (retainLoadedGoalTool) session.previousGoalMcp = session.mcp
         if (server !== undefined) {
           session.mcp = server.command !== undefined
             ? { command: server.command, args: server.args ?? [], env: server.env }

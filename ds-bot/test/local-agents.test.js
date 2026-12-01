@@ -2480,6 +2480,55 @@ test('acp exposes per-model thought_level efforts, maps Antigravity presets, and
   assert.match(restored.text, /effort: medium/)
 })
 
+test('Antigravity resumes an idle Bot with its current MCP tools while its peer stays live (#2786)', async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'dsb-agy-resume-'))
+  const records = {}
+  const tools = {
+    admin: [{ name: 'group_goal', parameters: { type: 'object', properties: { action: { type: 'string' } } } }],
+    peer: [{ name: 'message_bot', parameters: { type: 'object' } }],
+  }
+  const adapter = makeAdapter({
+    records, acpArgs: ['--agy-modes', '--retain-loaded-goal-tool'], cwdFor: async () => cwd,
+    toolsFor: (_options, sessionId) => tools[sessionId],
+  })
+  t.after(async () => {
+    await adapter.dispose()
+    rmSync(cwd, { recursive: true, force: true })
+  })
+  const histories = { admin: [], peer: [] }
+  async function callTool(sessionId, name) {
+    const history = histories[sessionId]
+    const send = () => collect(adapter.stream(options(sessionId, history, { provider: 'local-antigravity', model: 'fake-large', tools: tools[sessionId] })))
+    history.push(user(`u${history.length}`, `call-tool ${name}`))
+    const requested = await send()
+    assert.deepEqual(requested.calls.map(call => call.name), [name], requested.text)
+    history.push(toolResult(`r${history.length}`, requested.calls[0].id, `${sessionId} result`))
+    assert.equal((await send()).text, `tool said: ${sessionId} result`)
+  }
+
+  await callTool('peer', 'message_bot')
+  await callTool('admin', 'group_goal')
+  const peerSession = adapter.live.get('peer').engineSession
+  const peerChild = peerSession._worker.child
+  const admin = adapter.live.get('admin')
+  assert.equal(admin.engineSession._worker.child, peerChild)
+  const savedId = records.admin.cliSessionId
+  await adapter.closeLive(admin, { idle: true })
+
+  await callTool('admin', 'group_goal')
+  assert.equal(records.admin.cliSessionId, savedId)
+  const resumed = adapter.live.get('admin').engineSession
+  assert.equal(resumed.resumed, true)
+  assert.notEqual(resumed._worker.child, peerChild)
+  await Promise.all([
+    once(resumed._worker.child, 'exit', { signal: AbortSignal.timeout(5_000) }),
+    adapter.closeSession('admin'),
+  ])
+  await callTool('peer', 'message_bot')
+  assert.equal(adapter.live.get('peer').engineSession, peerSession)
+  assert.equal(peerSession._worker.child, peerChild)
+})
+
 test('cwdPerProcess isolates ACP child cwd per folder, shares within a folder, and closes probe workers', async (t) => {
   const dirA = realpathSync(mkdtempSync(join(tmpdir(), 'dsb-agy-a-')))
   const dirB = realpathSync(mkdtempSync(join(tmpdir(), 'dsb-agy-b-')))
