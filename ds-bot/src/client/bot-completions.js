@@ -35,9 +35,8 @@ export function watchBotCompletions({ roster, sessions, statuses, unread, ui, on
         if (!active && (previous[id] === true || (!seen.has(id) && hidden.length === 0 && status?.completionUnread === true))) next[id] = true
         continue
       }
-      const latest = outline.at(-1)
-      const running = status?.running === true || row?.running === true
-      const end = running && !latest?.response ? outline.length - 2 : outline.length - 1
+      // A turn can appear before running is set. Only a reply can have been read.
+      const end = outline.findLastIndex(entry => entry.response)
       const closed = outline[end]?.turn ?? -1
       if (active) {
         seen.set(id, Math.max(seen.get(id) ?? -1, closed))
@@ -51,7 +50,7 @@ export function watchBotCompletions({ roster, sessions, statuses, unread, ui, on
       // DSH clears its flag when any new turn starts. Keep the read boundary
       // instead, so later private completions cannot erase an earlier reply.
       for (let i = end; i >= 0 && outline[i].turn > seen.get(id); i -= 1) {
-        if (hidden.includes(outline[i].turn)) continue
+        if (!outline[i].response || hidden.includes(outline[i].turn)) continue
         next[id] = true
         break
       }

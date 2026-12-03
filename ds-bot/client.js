@@ -85706,9 +85706,7 @@ function watchBotCompletions({ roster, sessions, statuses, unread, ui, onReconci
         if (!active && (previous[id] === true || !seen.has(id) && hidden.length === 0 && status?.completionUnread === true)) next[id] = true;
         continue;
       }
-      const latest = outline2.at(-1);
-      const running = status?.running === true || row?.running === true;
-      const end = running && !latest?.response ? outline2.length - 2 : outline2.length - 1;
+      const end = outline2.findLastIndex((entry) => entry.response);
       const closed = outline2[end]?.turn ?? -1;
       if (active) {
         seen.set(id, Math.max(seen.get(id) ?? -1, closed));
@@ -85719,7 +85717,7 @@ function watchBotCompletions({ roster, sessions, statuses, unread, ui, onReconci
         seen.set(id, unreadLatest ? outline2[end - 1]?.turn ?? -1 : closed);
       }
       for (let i = end; i >= 0 && outline2[i].turn > seen.get(id); i -= 1) {
-        if (hidden.includes(outline2[i].turn)) continue;
+        if (!outline2[i].response || hidden.includes(outline2[i].turn)) continue;
         next[id] = true;
         break;
       }
