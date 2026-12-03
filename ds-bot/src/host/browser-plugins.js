@@ -323,7 +323,7 @@ export function install(rt) {
   // `builtin:script`, or legacy `config.browserPlugin` / `config.browserPluginApi`) when
   // writable so callers expecting immediate tool registration work without waiting a tick.
   const desiredBrowser = rt.plugins?.desiredSlotTarget?.('browser')
-  if (!rt.readOnly?.() && typeof desiredBrowser === 'string' && desiredBrowser.startsWith('builtin:')) {
+  if (!rt.readOnly?.() && rt.hasLoaded?.() !== false && typeof desiredBrowser === 'string' && desiredBrowser.startsWith('builtin:')) {
     rt.plugins.mountBuiltinSlotSync?.('browser', desiredBrowser)
   }
 

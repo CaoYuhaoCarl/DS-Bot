@@ -1914,3 +1914,227 @@ test('setSlot upgrades approved oversized general bundle to ready while blocking
   assert.equal(bundle.enabled, false)
   assert.equal(rt.plugins.getSlotActiveId('browser'), 'builtin:readonly')
 })
+
+test('in-pass readOnly-to-writable flip preserves readonly signature and remounts even when notifyStoreSync fires mid-pass (#2730)', async (t) => {
+  const tailBundle = {
+    name: 'tail-flip-pkg',
+    official: false,
+    availability: 'profile',
+    version: '1.0.0',
+    enabled: false,
+    installed: true,
+    optional: false,
+    removable: true,
+    updatable: false,
+    rows: [],
+    overrides: [],
+  }
+  let flipDuringEnforcement = false
+  const fakePm = {
+    async listBundles() {
+      return [{ ...tailBundle }]
+    },
+    async setBundleEnabled(name, enabled) {
+      if (name === tailBundle.name) tailBundle.enabled = enabled
+      if (flipDuringEnforcement) {
+        flipDuringEnforcement = false
+        transientReadOnly = true
+      }
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  let transientReadOnly = false
+  const { rt, stop } = startRuntime({
+    config: {
+      pluginFetch: async () => { throw new Error('offline') },
+    },
+    services: {
+      pluginManager: fakePm,
+    },
+  })
+  t.after(stop)
+  await rt.load()
+  await rt.pluginEndpoint('list', {})
+
+  const origReadOnly = rt.readOnly.bind(rt)
+  rt.readOnly = () => (transientReadOnly ? 'The Bot team is open in another dsh' : origReadOnly())
+
+  // Guard check: `mountBuiltinSlotSync` itself refuses while read-only or before load.
+  transientReadOnly = true
+  assert.equal(rt.plugins.mountBuiltinSlotSync('browser', 'builtin:refs'), false)
+  transientReadOnly = false
+
+  let browserMounts = 0
+  let midPassSyncPromise = null
+  let mode = 'none'
+  const unregBrowser = rt.plugins.registerNative(defineBotPlugin({
+    id: 'ext:flip-browser',
+    name: 'Flip Browser',
+    slot: 'browser',
+    category: 'browser',
+    toolPrefixes: ['fb_'],
+    async mount(host) {
+      browserMounts += 1
+      const attempt = browserMounts
+      host.onDispose(() => {
+        if (attempt !== 2 && attempt !== 4) return
+        if (mode === 'mid-pass-sync' && transientReadOnly) {
+          // Host regains the lock BEFORE the in-flight pass finishes and triggers notifyStoreSync:
+          // `sig === pendingSyncSignature` must not drop the recovery reconcile.
+          transientReadOnly = false
+          midPassSyncPromise = rt.onPluginsStoreSync()
+        } else if (mode === 'silent-flip' && transientReadOnly) {
+          // Host becomes writable again before pass end without calling onPluginsStoreSync yet:
+          // pass tail must still keep `lastSyncSignature = 'readonly'` even after later general mounts.
+          transientReadOnly = false
+        }
+      })
+      if (attempt === 2 || attempt === 4) {
+        transientReadOnly = true
+      }
+    },
+  }))
+  t.after(unregBrowser)
+
+  const unregGeneral = rt.plugins.registerNative(defineBotPlugin({
+    id: 'ext:flip-general',
+    name: 'Flip General',
+    category: 'tools',
+    toolPrefixes: ['fg_'],
+    async mount() {},
+  }))
+  t.after(unregGeneral)
+
+  await rt.plugins.setSlot('browser', 'ext:flip-browser')
+  assert.equal(browserMounts, 1)
+  assert.equal(rt.plugins.getSlotActiveId('browser'), 'ext:flip-browser')
+
+  // Case 1: Mid-pass `readOnly -> writable` + mid-pass `onPluginsStoreSync()` while `pendingSyncSignature` matches.
+  transientReadOnly = true
+  await rt.onPluginsStoreSync()
+  assert.equal(rt.plugins.getSlotActiveId('browser'), null)
+
+  mode = 'mid-pass-sync'
+  transientReadOnly = false
+  const firstPass = rt.onPluginsStoreSync()
+  await firstPass
+  assert.ok(midPassSyncPromise, 'general plugin triggered mid-pass writable onPluginsStoreSync')
+  await midPassSyncPromise
+  assert.equal(browserMounts, 3, 'aborted attempt (2) followed automatically by queued recovery mount (3)')
+  assert.equal(rt.plugins.getSlotActiveId('browser'), 'ext:flip-browser')
+
+  // Case 2: Mid-pass `readOnly -> writable` before pass end WITHOUT mid-pass `onPluginsStoreSync()`.
+  mode = 'none'
+  transientReadOnly = true
+  await rt.onPluginsStoreSync()
+  assert.equal(rt.plugins.getSlotActiveId('browser'), null)
+
+  mode = 'silent-flip'
+  transientReadOnly = false
+  await rt.onPluginsStoreSync()
+  assert.equal(browserMounts, 4, 'pass aborted slot on transient readOnly')
+  assert.equal(rt.plugins.getSlotActiveId('browser'), null)
+  mode = 'none'
+  await rt.onPluginsStoreSync()
+  assert.equal(browserMounts, 5, 'subsequent sync remounts because pass preserved readonly signature')
+  assert.equal(rt.plugins.getSlotActiveId('browser'), 'ext:flip-browser')
+
+  // Case 3: `readOnly` flipping true INSIDE `enforceBundleGateAlignment` (after slot/general pass)
+  // hits the post-enforcement `isReadOnly()` check, unmounts active mounts, and marks `'readonly'`.
+  rt.state.plugins.slots.browser = 'builtin:refs'
+  tailBundle.enabled = true
+  rt.state.plugins.consent['dsh:tail-flip-pkg'] = {
+    fingerprint: '0'.repeat(64),
+    grantedAt: '2026-01-01T00:00:00.000Z',
+  }
+  flipDuringEnforcement = true
+  await rt.onPluginsStoreSync()
+  assert.equal(rt.plugins.getSlotActiveId('browser'), null, 'post-enforcement readOnly check unmounts active slot')
+  transientReadOnly = false
+  await rt.onPluginsStoreSync()
+  assert.equal(rt.plugins.getSlotActiveId('browser'), 'builtin:refs', 'recovers cleanly after post-enforcement readOnly abort')
+})
+
+test('buildPluginsView aborts wait on reconcileQueue via signal and setSlot rolls back knownPrefixes on save failure (#2730)', async (t) => {
+  const bundle = {
+    name: 'rollback-prefixes-pkg',
+    official: false,
+    availability: 'profile',
+    version: '1.0.0',
+    enabled: false,
+    installed: true,
+    optional: false,
+    removable: true,
+    updatable: false,
+    rows: [],
+    overrides: [],
+  }
+  const fakePm = {
+    async listBundles() { return [{ ...bundle }] },
+    async setBundleEnabled(name, enabled) {
+      if (name === bundle.name) bundle.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const { rt, stop } = startRuntime({
+    config: {
+      pluginFetch: async () => { throw new Error('offline') },
+    },
+    services: { pluginManager: fakePm },
+  })
+  t.after(stop)
+  await rt.load()
+  await rt.pluginEndpoint('list', {})
+
+  // 1. `setSlot` save failure restores `store.knownPrefixes` when enabling a disabled bundle.
+  rt.state.plugins.custom['dsh:rollback-prefixes-pkg'] = {
+    id: 'dsh:rollback-prefixes-pkg',
+    name: 'Rollback Prefixes Browser',
+    slot: 'browser',
+    category: 'browser',
+    kind: 'dsh',
+    packageName: 'rollback-prefixes-pkg',
+    toolPrefixes: ['rpb_'],
+    install: { spec: 'rollback-prefixes-pkg', packageName: 'rollback-prefixes-pkg' },
+  }
+  rt.state.plugins.knownPrefixes['rollback-prefixes-pkg'] = ['rpb_']
+  await rt.save()
+
+  const origSave = rt.save.bind(rt)
+  rt.save = async () => {
+    throw Object.assign(new Error('disk full'), { code: 'ENOSPC' })
+  }
+  await assert.rejects(
+    () => rt.plugins.setSlot('browser', 'dsh:rollback-prefixes-pkg'),
+    /disk full/,
+  )
+  rt.save = origSave
+  assert.deepEqual(rt.state.plugins.knownPrefixes['rollback-prefixes-pkg'], ['rpb_'])
+
+  // 2. `buildPluginsView({ signal })` rejects promptly on abort instead of hanging on `reconcileQueue`.
+  let releaseMount
+  const mountBlocker = new Promise((resolve) => { releaseMount = resolve })
+  const unregHung = rt.plugins.registerNative(defineBotPlugin({
+    id: 'ext:hung-plugin',
+    name: 'Hung Plugin',
+    category: 'tools',
+    toolPrefixes: ['hung_'],
+    async mount() {
+      await mountBlocker
+    },
+  }))
+  t.after(() => {
+    releaseMount?.()
+    unregHung()
+  })
+
+  const hungReconcile = rt.plugins.reconcileAll()
+  const ac = new AbortController()
+  setTimeout(() => ac.abort(new DOMException('Caller aborted', 'AbortError')), 20)
+  await assert.rejects(
+    () => rt.plugins.buildPluginsView({ signal: ac.signal }),
+    err => err?.name === 'AbortError',
+  )
+  releaseMount()
+  await hungReconcile
+})
