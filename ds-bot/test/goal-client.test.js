@@ -197,6 +197,23 @@ test('goal state opened for one group does not open another group after a move',
   assert.equal(find(elsewhere, 'bt-goal-input'), null)
 })
 
+test('an idle goal offers a reply in the current group without changing its state', () => {
+  const panel = (state, readOnly) => find(renderHeader({ ...movedTeam(running(state)), readOnly },
+    { goalOpen: 'r1' }, {}, {}, 'r1-part2'), 'bt-goal-panel')
+  const idle = panel({ idle: true })
+  assert.match(text(idle), /Send a group message to continue/)
+  const reply = all(idle, 'bt-soft').find(button => text(button) === 'Reply in group')
+  assert.ok(reply)
+  let focused = 0
+  const input = { focus: () => { focused += 1 }, closest: () => null }
+  const column = { querySelector: () => input }
+  reply.props.onClick({ currentTarget: { closest: selector => selector === '[data-bt-center]' ? column : null } })
+  assert.equal(focused, 1)
+  for (const other of [panel({}), panel({ status: 'paused', idle: true }), panel({ idle: true }, 'locked')]) {
+    assert.doesNotMatch(text(other), /Reply in group/)
+  }
+})
+
 test('a group without a goal renders today\'s pill with no island', () => {
   const roster = team()
   roster.roomsById.r1.goal = undefined
