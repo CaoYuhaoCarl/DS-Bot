@@ -635,6 +635,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
     const idleCloseMs = this.deps.idleCloseMs ?? IDLE_CLOSE_MS
     const activeToolCloseMs = Math.max(idleCloseMs, this.deps.activeToolCloseMs ?? ACTIVE_TOOL_CLOSE_MS)
+    const turnIdleMs = idleCloseMs + (live.spec.turnIdleGraceMs ?? 0)
     let quietMs = 0
     let toolWasRunning = false
     const arm = (ms) => {
@@ -655,6 +656,10 @@ export class LocalAgentAdapter extends LlmAdapter {
         }
         if (running && !toolRunning && toolWasRunning) {
           live.scheduleIdle()
+          return
+        }
+        if (running && !toolRunning && quietMs < turnIdleMs) {
+          arm(turnIdleMs - quietMs)
           return
         }
         const error = running

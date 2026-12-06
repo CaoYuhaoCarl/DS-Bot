@@ -592,6 +592,50 @@ test('acp: a stalled prompt fails instead of ending normally or being replayed',
   assert.equal(adapter.providerRetryPolicy().maxRetries, 0)
 })
 
+// The fixture holds one real ACP prompt open. Only the host watchdog clock
+// advances while the CLI's model stream is quiet.
+for (const recovers of [true, false]) {
+  test(`antigravity: a quiet stream ${recovers ? 'can finish during the CLI retry' : 'still times out if the retry stays silent'}`, async (t) => {
+    const clock = makeFakeClock()
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-stream-retry-'))
+    const record = join(dir, 'requests.jsonl')
+    writeFileSync(record, '')
+    const adapter = makeAdapter({ ...clock, acpArgs: ['--record', record], cwdFor: async () => dir })
+    t.after(async () => {
+      await adapter.dispose()
+      rmSync(dir, { recursive: true, force: true })
+    })
+    const prompts = () => readFileSync(record, 'utf8').split('\n').filter(Boolean)
+      .map(JSON.parse).filter(entry => entry.method === 'session/prompt')
+    const pending = collect(adapter.stream(options('s1', [user('m1', 'hang')], {
+      provider: 'local-antigravity',
+    }))).catch(error => ({ error }))
+    for (let attempt = 0; !prompts().length && attempt < 300; attempt++) await delay(10)
+    assert.equal(prompts().length, 1)
+    const live = adapter.live.get('s1')
+    const { _peer: peer, acpSessionId } = live.engineSession
+    const id = peer.nextId
+    clock.advance(10 * 60_000 + 20_000)
+    assert.equal(live.dead, false, 'the host must leave time for the CLI to retry')
+    if (recovers) {
+      const update = { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'recovered' } }
+      peer.handleLine(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: acpSessionId, update } }))
+      peer.handleLine(JSON.stringify({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } }))
+      const outcome = await pending
+      assert.equal(outcome.text, 'recovered')
+      assert.equal(outcome.finish?.kind, 'stop')
+      clock.advance(10 * 60_000)
+      assert.equal(live.dead, true, 'a finished session still closes at the usual idle deadline')
+    } else {
+      clock.advance(100_000 - 1)
+      assert.equal(live.dead, false)
+      clock.advance(1)
+      assert.equal((await pending).error?.code, 'LOCAL_AGENT_EXIT')
+    }
+    assert.equal(prompts().length, 1)
+  })
+}
+
 test('acp: tool output without a label or status change keeps the turn alive', async (t) => {
   const adapter = makeAdapter()
   t.after(() => adapter.dispose())
