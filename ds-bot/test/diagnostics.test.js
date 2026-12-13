@@ -472,6 +472,85 @@ test('a one or two character private Bot name is scrubbed in a route segment of 
   await rt.stop()
 })
 
+test('diagnostics keep built-in local model IDs in switch errors and reports (#3813)', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-diag-local-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  const rt = host(home)
+  const route = 'local-antigravity'
+  const model = route + '/gemini-3-pro'
+  const appliedModel = 'local-codex-cli/gpt-5'
+  rt.state.bots.a = { model, appliedModel, blocked: { provider: route } }
+  const text = `Unknown model ID: gemini-3-pro (provider=${route}, previous=${appliedModel})`
+  rt.noteFailure({ text, provider: route, model, appliedModel })
+  const report = await rt.diagnostics.report()
+  const [entry] = report.entries
+  assert.equal(report.facts.models, model)
+  assert.equal(entry.provider, route)
+  assert.equal(entry.model, model)
+  assert.equal(entry.appliedModel, appliedModel)
+  assert.equal(entry.text, text)
+  await rt.stop()
+})
+
+test('local profile IDs are private even when the profile is no longer configured (#3813)', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-diag-profile-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  const rt = host(home)
+  const provider = 'local-codex-cli@sample_1'
+  const modelRef = provider + '/gpt-5'
+  rt.state.bots.a = { model: modelRef, failures: { x: { provider } } }
+  rt.state.bots.b = { id: 'b', name: 'sample', private: true }
+  rt.noteFailure({
+    provider, modelRef, model: 'gpt-5',
+    text: `${modelRef} ${encodeURIComponent('model=' + modelRef)} local-claude-code@old-profile/sonnet`,
+    stack: `Error\n    at ${provider}`, details: { route: provider },
+  })
+  const report = await rt.diagnostics.report()
+  const [entry] = report.entries
+  assert.equal(report.facts.models, 'local-codex-cli/gpt-5')
+  assert.equal(entry.provider, 'local-codex-cli')
+  assert.equal(entry.modelRef, 'local-codex-cli/gpt-5')
+  assert.equal(entry.model, 'gpt-5')
+  assert.equal(entry.text, 'local-codex-cli/gpt-5 model%3Dlocal-codex-cli%2Fgpt-5 local-claude-code/sonnet')
+  await rt.stop()
+  const disk = readFileSync(join(home, 'logs', 'diagnostics.jsonl'), 'utf8')
+  assert.doesNotMatch(JSON.stringify(report) + disk, /sample_1|old-profile/)
+})
+
+test('unknown local routes and custom gateways stay hidden in diagnostics (#3813)', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-diag-unknown-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  const rt = host(home)
+  for (const provider of ['local-unknown', 'local-acp-example', 'corp-gateway']) {
+    const ref = provider + '/internal-model'
+    rt.state.bots.a.model = ref
+    rt.noteFailure({ text: `Unknown model ID: internal-model (${ref})`, provider, model: 'local-codex-cli/gpt-5', modelRef: ref })
+  }
+  const report = await rt.diagnostics.report()
+  for (const entry of report.entries) {
+    assert.equal(entry.provider, 'custom/[hidden]')
+    assert.equal(entry.modelRef, 'custom/[hidden]')
+    assert.equal(entry.model, 'custom/[hidden]')
+  }
+  assert.doesNotMatch(JSON.stringify(report), /local-unknown|local-acp-example|corp-gateway|internal-model/)
+  await rt.stop()
+})
+
+test('a private gateway nested under a built-in CLI stays hidden (#3813)', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-diag-nested-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  const rt = host(home)
+  for (const prefix of ['', 'openrouter/']) {
+    const model = `local-opencode@sample_2/${prefix}corp-gateway/internal-model`
+    rt.state.bots.a.model = model
+    rt.noteFailure({ provider: 'local-opencode@sample_2', model, modelRef: model.slice(model.indexOf('/') + 1), text: `Failed to select ${model}` })
+  }
+  const report = await rt.diagnostics.report()
+  for (const entry of report.entries) assert.equal(entry.model, 'custom/[hidden]')
+  assert.doesNotMatch(JSON.stringify(report), /sample_2|corp-gateway|internal-model/)
+  await rt.stop()
+})
+
 test('an entry from a custom provider hides a model that starts with a known provider prefix', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-diag-custom-prefixed-model-'))
   t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))

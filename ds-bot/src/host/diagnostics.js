@@ -11,6 +11,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { format } from 'node:util'
 import { redactSecretsForLog } from '../shared/secret-mask.js'
+import { ENGINES, splitProfileRoute } from './local-agents/engines.js'
 
 export const KEEP = 200
 const LOG_MAX_BYTES = 1 << 20
@@ -624,7 +625,7 @@ export function cleanText(text, { redact = value => value, home = homedir(), max
     out = redactFileUris(out, pathLabels)
     out = redactAbsolutePaths(out)
   }
-  out = replaceNamed(out, named, { strictNames })
+  out = replaceNamed(stripLocalProfiles(out), named, { strictNames })
   return Number.isFinite(maxLength) && out.length > maxLength ? `${out.slice(0, maxLength)}…` : out
 }
 
@@ -696,6 +697,7 @@ export const dshVersion = () => {
 }
 
 const KNOWN_MODEL_PROVIDERS = new Set([
+  ...Object.keys(ENGINES),
   'deepseek', 'deepseek-official', 'deepseek-account', 'openai', 'openai-chatgpt', 'anthropic', 'google',
   'openrouter', 'modelgo', 'xai', 'xai-plan', 'mistral', 'groq', 'ollama', 'lmstudio', 'chatgpt',
   'stepfun', 'stepfun-cn', 'stepfun-plan', 'stepfun-plan-cn',
@@ -709,9 +711,20 @@ const KNOWN_MODEL_PROVIDERS = new Set([
   'azure', 'bedrock', 'vertex', 'claude-code', 'codex', 'gemini', 'antigravity',
   'opencode', 'cursor', 'devin', 'qoder',
 ])
-const diagnosticModel = (ref) => {
-  const provider = String(ref ?? '').split('/')[0].trim().toLowerCase()
-  return KNOWN_MODEL_PROVIDERS.has(provider) ? ref : 'custom/[hidden]'
+// Old log entries, stack frames and URL-encoded refs can still name a profile
+// after its Bot has been removed. Only the built-in route is public.
+const stripLocalProfiles = text => text.replace(/(?:(?<![\w-])|(?<=%[0-9a-f]{2}))(local-[\w-]+)(?:@|%40)([\w-]+)/gi,
+  (match, route, id) => splitProfileRoute(route + '@' + id)?.baseRoute ?? match)
+
+const diagnosticModel = (ref, source) => {
+  const clean = stripLocalProfiles(String(ref ?? ''))
+  const parts = clean.split('/')
+  const provider = parts[0].trim().toLowerCase()
+  if (!KNOWN_MODEL_PROVIDERS.has(provider)) return 'custom/[hidden]'
+  // A CLI such as OpenCode can itself point to a private gateway.
+  if ((Object.hasOwn(ENGINES, provider) || (typeof source === 'string' && Object.hasOwn(ENGINES, source)))
+    && parts.slice(1, -1).some(part => !KNOWN_MODEL_PROVIDERS.has(part))) return 'custom/[hidden]'
+  return clean
 }
 
 export function install(rt) {
@@ -831,16 +844,16 @@ export function install(rt) {
     const models = new Set()
     const addProvider = (provider) => {
       if (typeof provider !== 'string' || provider.trim() === '') return
-      const key = provider.trim().toLowerCase()
+      const key = stripLocalProfiles(provider.trim()).toLowerCase()
       if (!KNOWN_MODEL_PROVIDERS.has(key)) providers.add(provider.trim())
     }
     const addRef = (ref) => {
       if (typeof ref !== 'string' || ref.trim() === '' || diagnosticModel(ref) !== 'custom/[hidden]') return
-      const cleanRef = ref.trim()
+      const cleanRef = stripLocalProfiles(ref.trim())
       refs.add(cleanRef)
       const slash = cleanRef.indexOf('/')
       if (slash > 0) {
-        providers.add(cleanRef.slice(0, slash))
+        addProvider(cleanRef.slice(0, slash))
         if (slash < cleanRef.length - 1) models.add(cleanRef.slice(slash + 1))
       }
     }
@@ -1028,7 +1041,7 @@ export function install(rt) {
         out[key] = 'custom/[hidden]'
         continue
       }
-      out[key] = model.includes('/') ? diagnosticModel(model) : (modelFacts.models.has(model) ? 'custom/[hidden]' : model)
+      out[key] = model.includes('/') ? diagnosticModel(model, out.provider) : (modelFacts.models.has(model) ? 'custom/[hidden]' : model)
     }
     if (typeof out.bot === 'string') out.bot = botIsPrivate ? '[private Bot]' : cleanBody(out.bot)
     if (typeof out.where === 'string') out.where = cleanWhere(out.where, info, privateSource)
@@ -1124,7 +1137,7 @@ export function install(rt) {
 
   const facts = () => {
     const bots = Object.values(rt.state.bots)
-    const models = [...new Set(bots.map(bot => bot.model ?? bot.appliedModel).filter(Boolean).map(diagnosticModel))]
+    const models = [...new Set(bots.map(bot => bot.model ?? bot.appliedModel).filter(Boolean).map(ref => diagnosticModel(ref)))]
     const count = (n, one, many) => `${n} ${n === 1 ? one : many}`
     const groups = Object.keys(rt.state.rooms).length
     return {
