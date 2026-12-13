@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, test } from 'node:test'
-import { cleanVersion, defaultUpdateChannel, IN_PLACE_IDLE_TIMEOUT_MS, install, isEligiblePluginUpdate, newer, ROLLBACK_REPAIR_TIMEOUT_MS, sourceOf } from '../src/host/update.js'
+import { cleanVersion, defaultUpdateChannel, fetchJson, IN_PLACE_IDLE_TIMEOUT_MS, install, isEligiblePluginUpdate, newer, ROLLBACK_REPAIR_TIMEOUT_MS, sourceOf } from '../src/host/update.js'
+import { connectProxy, withProxyEnv } from './proxy-fixture.js'
 
 const PKG = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
 const flush = async () => { for (let index = 0; index < 14; index += 1) await Promise.resolve() }
@@ -16,6 +18,89 @@ const settle = async (rt, tries = 200) => {
 }
 const realFetch = globalThis.fetch
 afterEach(() => { globalThis.fetch = realFetch })
+
+async function localServer(t, handler) {
+  const server = createServer(handler)
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => {
+    server.closeAllConnections()
+    server.close()
+  })
+  return `http://127.0.0.1:${server.address().port}`
+}
+
+test('plugin update checks use the HTTP proxy on each request and honor bypass rules (#3548)', async t => {
+  const origin = await localServer(t, (_, res) => res.end('"direct"'))
+  const requests = []
+  const proxy = await localServer(t, (req, res) => {
+    requests.push([req.url, req.headers.accept, req.headers['user-agent']])
+    res.end('"proxied"')
+  })
+  withProxyEnv(t, {})
+  const url = origin + '/latest'
+  assert.equal(await fetchJson(url), 'direct')
+  process.env.HTTP_PROXY = proxy
+  for (let i = 0; i < 2; i++) {
+    assert.equal(await fetchJson(url, { 'user-agent': 'update-test' }), 'proxied')
+    assert.deepEqual(requests[i], [url, 'application/json', 'update-test'])
+  }
+  // An invalid escape in the unrelated HTTPS setting must not break HTTP.
+  process.env.HTTPS_PROXY = 'http://%zz@127.0.0.1:1'
+  process.env.NO_PROXY = new URL(origin).host
+  assert.equal(await fetchJson(url), 'direct')
+  process.env.no_proxy = ''
+  assert.equal(await fetchJson(url), 'proxied')
+  process.env.http_proxy = ''
+  assert.equal(await fetchJson(url), 'direct')
+  assert.equal(requests.length, 3)
+})
+
+test('HTTPS update checks pick the HTTPS proxy or fall back to HTTP (#3548)', async t => {
+  const http = await connectProxy({ rejectStatus: 502 })
+  const https = await connectProxy({ rejectStatus: 502 })
+  t.after(() => { http.close(); https.close() })
+  withProxyEnv(t, { http_proxy: http.url, HTTPS_PROXY: https.url })
+  const origin = await localServer(t, (_, res) => res.end())
+  const url = origin.replace('http:', 'https:')
+  await assert.rejects(fetchJson(url))
+  assert.equal(https.connects[0]?.authority, new URL(url).host)
+  assert.equal(http.connects.length, 0)
+  delete process.env.HTTPS_PROXY
+  await assert.rejects(fetchJson(url))
+  assert.equal(http.connects[0]?.authority, new URL(url).host)
+})
+
+test('the update deadline still applies to a stalled proxied body (#3548)', async t => {
+  const origin = await localServer(t, (_, res) => res.end('"direct"'))
+  const proxy = await localServer(t, (_, res) => res.write('{"version":'))
+  withProxyEnv(t, { http_proxy: proxy })
+  await assert.rejects(fetchJson(origin), { name: /^(?:Abort|Timeout)Error$/ })
+})
+
+test('plugin update checks keep a dispatcher installed by the host (#3548)', async t => {
+  const origin = await localServer(t, (_, res) => res.end('"host"'))
+  const proxy = await localServer(t, (_, res) => res.end('"proxy"'))
+  withProxyEnv(t, { HTTP_PROXY: proxy })
+  const { Agent, Pool, getGlobalDispatcher, setGlobalDispatcher } = await import('undici')
+  const previous = getGlobalDispatcher()
+  const legacy = Symbol.for('undici.globalDispatcher.1')
+  const previousLegacy = globalThis[legacy]
+  let routed = false
+  const host = new Agent({ factory(origin, options) {
+    routed = true
+    return new Pool(origin, options)
+  } })
+  setGlobalDispatcher(host)
+  t.after(async () => {
+    setGlobalDispatcher(previous)
+    // setGlobalDispatcher wraps the old Agent. Restore Node's original identity.
+    globalThis[legacy] = previousLegacy
+    await host.destroy()
+  })
+  assert.equal(await fetchJson(origin), 'host')
+  assert.equal(routed, true)
+  assert.equal(getGlobalDispatcher(), host)
+})
 
 test('startup update checks wait 90 seconds, but manual checks run immediately', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })

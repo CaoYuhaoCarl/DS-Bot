@@ -101,10 +101,50 @@ export function sourceOf(spec) {
 const normalizeRegistry = url => `${String(url).trim().replace(/\/+$/, '')}/`
 export const encodeName = name => (name.startsWith('@') ? `@${encodeURIComponent(name.slice(1))}` : encodeURIComponent(name))
 
+// Match the socket transport's lowercase precedence and HTTP(S)-only policy.
+// Never pass malformed proxy URLs (which may contain credentials) to error logs.
+const proxyUrl = raw => {
+  if (!raw) return ''
+  try {
+    const url = new URL(raw.includes('://') ? raw : `http://${raw}`)
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return ''
+    // Undici decodes both proxies' userinfo before checking NO_PROXY.
+    decodeURIComponent(url.username)
+    decodeURIComponent(url.password)
+    return url.href
+  } catch {}
+  return ''
+}
+
+function updateProxy(url) {
+  const http = (process.env.http_proxy ?? process.env.HTTP_PROXY)?.trim()
+  const https = (process.env.https_proxy ?? process.env.HTTPS_PROXY)?.trim()
+  if (!http && !https) return
+  // Node 24 exposes its default Agent under both dispatcher versions. A host
+  // installing Undici 8 (including DSH's routing Agent) wraps the legacy one.
+  const current = globalThis[Symbol.for('undici.globalDispatcher.2')]
+  if (current !== globalThis[Symbol.for('undici.globalDispatcher.1')] || current?.constructor?.name !== 'Agent') return
+  const httpProxy = proxyUrl(http)
+  const httpsProxy = https ? proxyUrl(https) : httpProxy
+  if (!(new URL(url).protocol === 'https:' ? httpsProxy : httpProxy)) return
+  return { httpProxy, httpsProxy }
+}
+
 export const fetchJson = async (url, headers = {}) => {
-  const response = await fetch(url, { headers: { accept: 'application/json', ...headers }, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) })
-  if (!response.ok) throw new Error(`${url} answered ${response.status}`)
-  return response.json()
+  const options = { headers: new Headers({ accept: 'application/json', ...headers }), signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) }
+  const proxy = updateProxy(url)
+  if (proxy) {
+    // Load only after the launcher has had a chance to install its own policy.
+    const { Dispatcher1Wrapper, EnvHttpProxyAgent } = await import('undici')
+    options.dispatcher = new Dispatcher1Wrapper(new EnvHttpProxyAgent(proxy))
+  }
+  try {
+    const response = await fetch(url, options)
+    if (!response.ok) throw new Error(`${url} answered ${response.status}`)
+    return await response.json()
+  } finally {
+    await options.dispatcher?.destroy()
+  }
 }
 
 // The registries the plugin manager installs from, in its order: its configured
