@@ -551,6 +551,92 @@ test('a private gateway nested under a built-in CLI stays hidden (#3813)', async
   await rt.stop()
 })
 
+test('CLI diagnostics hide private providers and model IDs without the engine prefix (#3813)', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-diag-parts-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  const rt = host(home)
+  const provider = 'local-opencode@sample_2'
+  rt.state.bots.a.model = provider + '/openrouter/corp-gateway/internal-model'
+  rt.noteFailure({
+    provider, model: 'internal-model', appliedModel: 'corp-gateway/internal-model',
+    text: 'Provider corp-gateway failed for internal-model (openrouter/corp-gateway/internal-model)',
+  })
+  rt.noteFailure({ text: 'Missing engine prefix', modelRef: 'openrouter/corp-gateway/internal-model' })
+  const report = await rt.diagnostics.report()
+  await rt.stop()
+  assert.equal(report.entries.find(entry => entry.provider).model, 'custom/[hidden]')
+  assert.equal(report.entries.find(entry => !entry.provider).modelRef, 'custom/[hidden]')
+  const disk = readFileSync(join(home, 'logs', 'diagnostics.jsonl'), 'utf8')
+  assert.doesNotMatch(JSON.stringify(report) + disk, /sample_2|corp-gateway|internal-model/)
+})
+
+test('diagnostics hide mixed-case routes, profile display names and profile directories (#3813)', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-diag-names-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  const rt = host(home)
+  const configDir = join(home, 'custom-dir')
+  rt.state.localAgents = {
+    profiles: [{ baseRoute: 'local-antigravity', id: 'sample_1', name: 'Sample Account', configDir }],
+    retiredProfiles: ['local-codex-cli@old_profile'],
+  }
+  const current = join(home, 'cli-profiles', 'antigravity-sample_1')
+  const old = join(home, 'cli-profiles', 'codex-cli-old_profile')
+  rt.noteFailure({
+    text: 'Antigravity (Sample Account) failed for LOCAL-ANTIGRAVITY@Sample_1 and Codex CLI (old_profile)',
+    model: 'local-codex-cli@Old_Profile/gpt-5',
+    details: { files: [current, configDir, old].map(dir => join(dir, 'file')) },
+  })
+  const report = await rt.diagnostics.report()
+  await rt.stop()
+  const [entry] = report.entries
+  assert.equal(entry.model, 'local-codex-cli/gpt-5')
+  assert.match(entry.text, /Antigravity.*local-antigravity.*Codex CLI/)
+  for (const file of entry.details.files) assert.match(file, /^\[dsh-profile\][\\/]file$/)
+  const log = join(home, 'logs', 'diagnostics.jsonl')
+  const disk = readFileSync(log, 'utf8')
+  assert.doesNotMatch(JSON.stringify(report) + disk, /sample_1|old_profile|Sample Account|custom-dir/i)
+
+  const legacy = { time: Date.now(), level: 'warn', source: 'host', text: old.replace(home, '[bot-home]') }
+  await fsp.appendFile(log, JSON.stringify(legacy) + '\n')
+  const restarted = host(home, { state: rt.state })
+  const restored = await restarted.diagnostics.report()
+  await restarted.stop()
+  assert.equal(restored.entries[0].text, '[dsh-profile]')
+  assert.doesNotMatch(JSON.stringify(restored), /old_profile/)
+})
+
+test('diagnostics compare CLI routes and provider segments case-insensitively (#3813)', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-diag-case-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  const rt = host(home)
+  const model = 'local-opencode/OpenRouter/gpt-5'
+  rt.state.bots.a.model = model
+  rt.state.bots.b = { model: 'private-gateway/openai/gpt-5' }
+  rt.noteFailure({ text: 'Direct public route', provider: 'openai', model: 'openai/gpt-5' })
+  rt.noteFailure({ text: 'Failed', provider: ' LOCAL-OPENCODE ', model, modelRef: 'openrouter/corp-gateway/internal-model' })
+  const report = await rt.diagnostics.report()
+  await rt.stop()
+  assert.equal(report.entries[0].modelRef, 'custom/[hidden]')
+  assert.equal(report.entries[0].model, model)
+  assert.equal(report.entries[1].model, 'openai/gpt-5')
+  assert.equal(report.facts.models, model + ', custom/[hidden]')
+})
+
+test('model summaries and entries scrub credentials and Windows paths after a local route (#3813)', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-diag-summary-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  const rt = host(home)
+  for (const suffix of ['sk-' + 'samplevalue', 'demo?token=samplequery', 'C:\\example\\private-dir\\model']) {
+    const model = 'local-codex-cli/' + suffix
+    rt.state.bots.a = { appliedModel: model }
+    rt.noteFailure({ text: 'Model unavailable', model })
+    const report = await rt.diagnostics.report()
+    assert.doesNotMatch(JSON.stringify(report), /samplevalue|samplequery|private-dir/)
+  }
+  await rt.stop()
+  assert.doesNotMatch(readFileSync(join(home, 'logs', 'diagnostics.jsonl'), 'utf8'), /samplevalue|samplequery|private-dir/)
+})
+
 test('an entry from a custom provider hides a model that starts with a known provider prefix', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-diag-custom-prefixed-model-'))
   t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
