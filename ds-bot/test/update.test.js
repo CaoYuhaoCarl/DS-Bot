@@ -1,11 +1,17 @@
 import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
+import { createServer as createHttpsServer } from 'node:https'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, test } from 'node:test'
+import { promisify } from 'node:util'
 import { cleanVersion, defaultUpdateChannel, fetchJson, IN_PLACE_IDLE_TIMEOUT_MS, install, isEligiblePluginUpdate, newer, ROLLBACK_REPAIR_TIMEOUT_MS, sourceOf } from '../src/host/update.js'
-import { connectProxy, withProxyEnv } from './proxy-fixture.js'
+import { selfSigned } from './fixtures/self-signed.mjs'
+import { clearProxyEnv, connectProxy, withProxyEnv } from './proxy-fixture.js'
+
+clearProxyEnv()
 
 const PKG = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
 const flush = async () => { for (let index = 0; index < 14; index += 1) await Promise.resolve() }
@@ -19,14 +25,14 @@ const settle = async (rt, tries = 200) => {
 const realFetch = globalThis.fetch
 afterEach(() => { globalThis.fetch = realFetch })
 
-async function localServer(t, handler) {
-  const server = createServer(handler)
+async function localServer(t, handler, tls) {
+  const server = tls ? createHttpsServer(tls, handler) : createServer(handler)
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
   t.after(() => {
     server.closeAllConnections()
     server.close()
   })
-  return `http://127.0.0.1:${server.address().port}`
+  return `${tls ? 'https' : 'http'}://127.0.0.1:${server.address().port}`
 }
 
 test('plugin update checks use the HTTP proxy on each request and honor bypass rules (#3548)', async t => {
@@ -70,6 +76,61 @@ test('HTTPS update checks pick the HTTPS proxy or fall back to HTTP (#3548)', as
   assert.equal(http.connects[0]?.authority, new URL(url).host)
 })
 
+// Start a fresh process so the CA is scoped to this test and both dispatcher
+// initialization orders can be exercised before the first built-in fetch.
+async function httpsRegistry(t) {
+  const tls = selfSigned('127.0.0.1')
+  const dir = mkdtempSync(join(tmpdir(), 'update-ca-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const ca = join(dir, 'ca.pem')
+  writeFileSync(ca, tls.cert)
+  const origin = await localServer(t, (_, res) => res.end('{"version":"1.2.3"}'), tls)
+  const run = async (urls, env, preload = false) => {
+    const script = `
+      import assert from 'node:assert/strict'
+      if (${preload}) await import('undici')
+      const { fetchJson } = await import('./src/host/update.js')
+      for (const url of process.argv.slice(1)) assert.equal((await fetchJson(url)).version, '1.2.3')
+    `
+    await promisify(execFile)(process.execPath, ['--input-type=module', '-e', script, ...urls], {
+      cwd: new URL('../', import.meta.url), env: { ...process.env, NODE_EXTRA_CA_CERTS: ca, ...env }, timeout: 20_000,
+    })
+  }
+  return { origin, run }
+}
+
+for (const preload of [false, true]) {
+  test(`HTTPS update checks read JSON through CONNECT (Undici preloaded: ${preload}) (#3548)`, async t => {
+    const { origin, run } = await httpsRegistry(t)
+    const proxy = await connectProxy()
+    t.after(() => proxy.close())
+    await run([origin, origin], { HTTPS_PROXY: proxy.url }, preload)
+    assert.deepEqual(proxy.connects.map(req => req.authority), [new URL(origin).host, new URL(origin).host])
+  })
+}
+
+test('an unsupported HTTPS proxy prevents HTTP fallback even after a redirect (#3548)', async t => {
+  const { origin, run } = await httpsRegistry(t)
+  const requests = []
+  const proxy = await localServer(t, (req, res) => {
+    requests.push(req.url)
+    res.writeHead(302, { location: origin })
+    res.end()
+  })
+  const mirror = await localServer(t, (_, res) => res.writeHead(500).end())
+  await run([mirror, origin], { HTTP_PROXY: proxy, HTTPS_PROXY: 'socks5://127.0.0.1:1' })
+  assert.deepEqual(requests, [mirror + '/'])
+})
+
+test('a replacement fetch keeps control over its dispatcher (#3548)', async t => {
+  withProxyEnv(t, { HTTP_PROXY: 'http://127.0.0.1:1' })
+  globalThis.fetch = async (_, options) => {
+    assert.equal(options.dispatcher, undefined)
+    return { ok: true, json: async () => 'host' }
+  }
+  assert.equal(await fetchJson('http://127.0.0.1/'), 'host')
+})
+
 test('the update deadline still applies to a stalled proxied body (#3548)', async t => {
   const origin = await localServer(t, (_, res) => res.end('"direct"'))
   const proxy = await localServer(t, (_, res) => res.write('{"version":'))
@@ -86,7 +147,8 @@ test('plugin update checks keep a dispatcher installed by the host (#3548)', asy
   const legacy = Symbol.for('undici.globalDispatcher.1')
   const previousLegacy = globalThis[legacy]
   let routed = false
-  const host = new Agent({ factory(origin, options) {
+  // A routing factory can have the same name as Undici's own default.
+  const host = new Agent({ factory: function defaultFactory(origin, options) {
     routed = true
     return new Pool(origin, options)
   } })
