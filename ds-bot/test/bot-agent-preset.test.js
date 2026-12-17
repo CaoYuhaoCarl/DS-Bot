@@ -472,6 +472,25 @@ test('the composition inventory marks PTC even when its id does not say so', asy
   assert.equal(host.created.at(-1).agentPreset, 'programming')
 })
 
+test('the composition inventory recognizes DSH 0.3.0 tool-registry-ptc modules and entryIds (#4027)', async (t) => {
+  for (const ptcRow of [
+    { moduleName: '@deepseek-ai/dsh-tool-registry-ptc', enabled: true },
+    { entryId: 'tool-registry-ptc', enabled: true },
+  ]) {
+    const host = start({ presets: [{ id: 'composer', name: 'Composer' }, { id: 'programming', name: 'Programming' }] })
+    t.after(host.stop)
+    host.presetService.defaultId = 'standard'
+    host.presetService.compositionInventory = async () => [
+      { id: 'composer', rows: [ptcRow] },
+      { id: 'programming', rows: [{ moduleName: '@deepseek-ai/dsh-tool-registry-ptc', enabled: false }] },
+    ]
+    await host.call('state')
+    const writer = (await host.call('create-bot', { name: 'Writer' })).value
+    assert.equal(writer.agentPreset, undefined)
+    assert.equal(host.created.at(-1).agentPreset, 'programming')
+  }
+})
+
 test('the PTC id fallback is case-insensitive', async (t) => {
   const host = start({ presets: [{ id: 'OPS-PTC', name: 'OPS PTC' }, { id: 'programming', name: 'Programming' }] })
   t.after(host.stop)

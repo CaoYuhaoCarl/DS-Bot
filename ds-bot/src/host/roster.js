@@ -270,6 +270,14 @@ export function install(rt) {
   // The built-in PTC composition is the one Bot Sessions avoid when a native-tool
   // preset is available. Current registries can prove it from the public composition
   // inventory; older ones cannot, so the shipped id shape is the conservative fallback.
+  const PTC_MODULE_NAMES = new Set([
+    '@deepseek-ai/dsh-tool-executor-ptc',
+    '@deepseek-ai/dsh-tool-registry-ptc',
+  ])
+  const PTC_ENTRY_IDS = new Set([
+    'tool-executor-ptc',
+    'tool-registry-ptc',
+  ])
   async function ptcPresetIds(rows) {
     const presets = ctx.get?.('agentPresets')
     if (typeof presets?.compositionInventory === 'function') {
@@ -277,7 +285,7 @@ export function install(rt) {
         const inventory = await presets.compositionInventory()
         return new Set((Array.isArray(inventory) ? inventory : [])
           .filter(entry => (entry?.rows ?? []).some(row => row?.enabled !== false
-            && (row?.moduleName === '@deepseek-ai/dsh-tool-executor-ptc' || row?.entryId === 'tool-executor-ptc')))
+            && (PTC_MODULE_NAMES.has(row?.moduleName) || PTC_ENTRY_IDS.has(row?.entryId))))
           .map(entry => entry.id))
       } catch {
         // The id-shape fallback below still keeps the deterministic order.
