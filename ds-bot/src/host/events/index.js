@@ -1348,11 +1348,11 @@ export function install(rt) {
   }
 
   // What is set to wake a Bot in its chat, by name. `fails`: why it cannot at the moment. `aside`:
-  // what came in without waking it (only.js). One that was switched off, has done its one time, or
-  // only tells the user or waits for the next turn, is left out.
+  // what came in without waking it (only.js), from those that can. One that was switched off, has
+  // done its one time, or only tells the user or waits for the next turn, is left out.
   const watchesFor = botId => router.listWatches({ targetKey: `bot:${botId}` }).filter(watch => watch.mode === 'wake' && !['disabled', 'completed', 'claimed'].includes(watch.status)).map((watch) => {
     const fails = watch.status === 'active' ? (watch.kind === 'mail' ? probes.mailBlocked(watch) : undefined) : headOf(watch.lastError || watch.pauseReason || watch.status, 140)
-    return { id: watch.id, name: `${watch.name} (${watch.kind}${watch.only === undefined ? '' : `, only ${watch.only.join(' / ')}`})`, ...(fails === undefined ? {} : { fails }), ...(watch.aside === undefined ? {} : { aside: watch.aside }) }
+    return { id: watch.id, name: `${watch.name} (${watch.kind}${watch.only === undefined ? '' : `, only ${watch.only.join(' / ')}`})`, ...(fails === undefined ? { aside: router.asideFor(watch) } : { fails }) }
   })
 
   Object.assign(rt, {

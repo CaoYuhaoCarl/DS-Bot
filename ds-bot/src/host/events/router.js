@@ -23,7 +23,7 @@ import {
   formatEventEnvelope,
 } from './envelope.js'
 import { TERMINAL_DECISION_OUTCOMES, monthKey, prevMonthKey } from './ledger.js'
-import { ASIDE_KEPT, asideCount, asideLines, cleanAside, comesWith, getsThrough, putAside, sinceTold, withoutEvent, wordsOf } from './only.js'
+import { ASIDE_KEPT, asideCount, asideLines, cleanAside, comesWith, getsThrough, putAside, sinceTold, toTell, withoutEvent, wordsOf } from './only.js'
 
 const nativeRealpathSync = realpathSync.native ?? realpathSync
 
@@ -1043,11 +1043,15 @@ export function createEventRouter(rt, eventLedger, {
     }
   }
 
+  // What a watch set aside, as far as whom it wakes may have it now: mail can be switched off for a
+  // Bot, a teammate become private, or a member leave the group since it came in.
+  const asideFor = watch => toTell(watch?.aside, from => canWatchReceiveEvent(rt, watch, from).allowed)
+
   function sanitizeWatchForCaller(watch, { isUser = true } = {}) {
     if (isUser) return { ...watch }
     const clone = { ...watch }
     // Titles others wrote come in the frame that says so, with what wakes the Bot.
-    if (watch.aside !== undefined) clone.aside = asideCount(watch.aside)
+    if (watch.aside !== undefined) clone.aside = asideCount(asideFor(watch))
     if (watch.config && typeof watch.config === 'object' && !Array.isArray(watch.config)) {
       const cfg = { ...watch.config }
       if (cfg.headers && typeof cfg.headers === 'object' && !Array.isArray(cfg.headers)) {
@@ -2881,7 +2885,7 @@ export function createEventRouter(rt, eventLedger, {
     const idemKey = (typeof deliveryKey === 'string' && deliveryKey !== '')
       ? deliveryKey
       : deliveryKeyOf(event.id, watch.id, tKey)
-    const aside = watches.find(w => w.id === watch.id)?.aside
+    const aside = asideFor(watches.find(w => w.id === watch.id))
     const also = withoutEvent(aside, event)
     const told = () => asideTold(watch.id, aside, { event, key: tKey, token })
     const envelope = await formatEventEnvelope(rt, event, watch, { coalescedCount, ...(also === undefined ? {} : { also: asideLines(also) }) })
@@ -5360,6 +5364,7 @@ export function createEventRouter(rt, eventLedger, {
     completeWatch,
     recordWatchCheck,
     recordWatchHit,
+    asideFor,
     asideTold,
     deleteWatch,
     handleTargetRemoved,

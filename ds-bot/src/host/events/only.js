@@ -3,7 +3,7 @@
 // business. What has none of the words wakes nobody. It is set aside on the watch (`aside`), and
 // its title comes along with the next thing that wakes the Bot: this watch, or its own look
 // (initiative.js). So a word too few makes something late and never loses it.
-import { sanitizeFrameField } from './envelope.js'
+import { inferSourceScope, sanitizeFrameField } from './envelope.js'
 
 // The parameter of the `watch` tool.
 export const ONLY_PARAM = { type: 'array', items: { type: 'string' }, description: 'Wake only for what has one of these words in its title, text, author or labels. For a place where much comes in that is not your business, such as the issues of a busy repository or a mailbox: give every word people use for yours, in each language they write there. The rest wakes nobody and is not lost: you get its titles with the next thing that wakes you.' }
@@ -37,9 +37,10 @@ export function getsThrough(only, event) {
   return only.some(word => hasWord(text, word))
 }
 
-// `items`: { n, id, key, title, by }, oldest first. `n` only ever grows, over all watches, so what a
-// message told of is whatever has no higher one than the highest it saw, no matter what came or
-// went since. `by`: the event about the same thing that is on its way to the Bot.
+// `items`: { n, id, key, title, from, by }, oldest first. `n` only ever grows, over all watches, so
+// a message told of what was pushed out since when that has no higher one than the highest it saw.
+// `from`: what decides who may have it (`canWatchReceiveEvent`), which can change until it is told.
+// `by`: the event about the same thing that is on its way to the Bot.
 // `older`: [n, how many], for those pushed out.
 const OLDER_KEPT = 100
 let last = 0
@@ -48,8 +49,8 @@ const orNothing = aside => (aside.items.length === 0 && aside.older.length === 0
 
 export function cleanAside(raw) {
   const items = (Array.isArray(raw?.items) ? raw.items : [])
-    .filter(item => Number.isSafeInteger(item?.n) && [item.id, item.key, item.title].every(part => typeof part === 'string'))
-    .map(({ n, id, key, title, by }) => ({ n, id, key, title, ...(typeof by === 'string' ? { by } : {}) }))
+    .filter(item => Number.isSafeInteger(item?.n) && [item.id, item.key, item.title].every(part => typeof part === 'string') && typeof item.from?.source?.kind === 'string')
+    .map(({ n, id, key, title, from, by }) => ({ n, id, key, title, from, ...(typeof by === 'string' ? { by } : {}) }))
   const older = (Array.isArray(raw?.older) ? raw.older : []).filter(entry => Array.isArray(entry) && entry.length === 2 && entry.every(Number.isSafeInteger))
   // `n` goes on from what was saved.
   last = Math.max(last, newest({ items, older }))
@@ -60,11 +61,16 @@ export function cleanAside(raw) {
 // that gives no thread, is about something else each time.
 const keyOf = ({ entityKey, source, id, title }) => String(entityKey && ![source?.id, `${source?.kind}:${source?.id}`].includes(entityKey) ? entityKey : id || title)
 
+const fromOf = ({ watchId, source, trust, target, privateBotId, ...event }) => {
+  const sourceScope = inferSourceScope(undefined, { source, trust, privateBotId, ...event })
+  return Object.fromEntries(Object.entries({ watchId, source: { kind: String(source?.kind ?? '') }, trust, target, privateBotId, sourceScope }).filter(([, value]) => value !== undefined && value !== null))
+}
+
 // The latest word on each thing.
 export function putAside(aside, event, kept = ASIDE_KEPT) {
   last += 1
   const key = keyOf(event)
-  const items = [...(aside?.items ?? []).filter(item => item.key !== key), { n: last, id: String(event.id), key, title: sanitizeFrameField(event.summary || event.title || event.eventType, TITLE_MAX) }]
+  const items = [...(aside?.items ?? []).filter(item => item.key !== key), { n: last, id: String(event.id), key, title: sanitizeFrameField(event.summary || event.title || event.eventType, TITLE_MAX), from: fromOf(event) }]
   const older = [...aside?.older ?? [], ...items.splice(0, Math.max(0, items.length - kept)).map(({ n }) => [n, 1])]
   // The oldest of them become one. If a message told of only some of those, they count once more.
   while (older.length > OLDER_KEPT) older.splice(0, 2, [older[1][0], older[0][1] + older[1][1]])
@@ -84,10 +90,17 @@ export function withoutEvent(aside, { id }) {
   return aside?.items.some(has) ? orNothing({ ...aside, items: aside.items.filter(item => !has(item)) }) : aside
 }
 
+// What can be told now. The rest waits.
+export function toTell(aside, may) {
+  const items = aside?.items.filter(({ from }) => may(from))
+  return items === undefined || items.length === aside.items.length ? aside : items.length === 0 ? undefined : { ...aside, items }
+}
+
 // What is left once `shown` was told.
 export function sinceTold(aside, shown) {
   const upTo = newest(shown)
-  return aside && orNothing({ items: aside.items.filter(({ n }) => n > upTo), older: aside.older.filter(([n]) => n > upTo) })
+  const told = new Set(shown.items.map(({ n }) => n))
+  return aside && orNothing({ items: aside.items.filter(({ n }) => !told.has(n)), older: aside.older.filter(([n]) => n > upTo) })
 }
 
 const olderCount = aside => aside.older.reduce((sum, [, count]) => sum + count, 0)

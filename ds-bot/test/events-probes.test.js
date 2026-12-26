@@ -363,7 +363,7 @@ test('the words of a watch: where they count, and what is kept of the rest', () 
   assert.equal(sinceTold(busy, busy), undefined)
   assert.equal(asideCount(sinceTold(all(busy, 3, 'a', 'b', 'c', 'd', 'e'), busy)), 5)
   // What was saved goes on where it was, also when something new comes in while it is told.
-  const saved = cleanAside(JSON.parse(JSON.stringify({ items: [{ n: 9e6, id: 'e1', key: '1', title: '1 opened' }], older: [[7, 3]] })))
+  const saved = cleanAside(JSON.parse(JSON.stringify({ items: [{ n: 9e6, id: 'e1', key: '1', title: '1 opened', from: { source: { kind: 'github' } } }], older: [[7, 3]] })))
   assert.deepEqual(list(saved), ['- 1 opened', '- and 3 older'])
   assert.deepEqual(list(sinceTold(all(sinceTold(saved, saved), 9, '2'), saved)), ['- 2'])
   // Not even when more comes in while a message goes out than is told apart: rather one too many.
@@ -575,6 +575,35 @@ test('what a watch held back is listed until the Bot has it, and not before it i
   assert.deepEqual(titles(), ['Order 2 came back'])
   router.saveWatch({ id: picky.id, target: { kind: 'room', roomId: 'r1' } }, { isUser: true })
   assert.equal(titles(), undefined)
+})
+
+test('what a watch set aside is told to whom may have it by then', async (t) => {
+  const h = createHost(t)
+  await h.rt.load()
+  const { router, acceptEvent } = h.rt.events
+  const target = { kind: 'bot', botId: 'b2' }
+  const watch = router.saveWatch({ kind: 'push', mode: 'wake', target, match: { eventTypes: ['came', 'turn_done'] }, only: ['refund'] }, { isUser: true })
+  const comes = (title, kind, rest) => acceptEvent({ source: { kind, id: kind, name: kind }, eventType: 'came', entityKey: title, title, ...rest })
+  const told = () => h.rt.watchesFor('b2')[0].aside?.items.map(({ title }) => title)
+  const got = () => h.followups.map(({ msg }) => msg.content[0].text).at(-1)
+  await comes('Invoice 7', 'mail')
+  await comes('Parcel 7', 'shop')
+  await comes('b1 is done', 'session', { eventType: 'turn_done', sourceScope: { kind: 'bot', botId: 'b1' } })
+  assert.deepEqual(told(), ['Invoice 7', 'Parcel 7', 'b1 is done'])
+  // The user takes the mail away from the Bot, and makes the other one private.
+  h.rt.state.connectors = { ...h.rt.state.connectors, mail: { offFor: ['b2'] } }
+  h.rt.botOf('b1').private = true
+  assert.deepEqual(told(), ['Parcel 7'])
+  await comes('A refund', 'shop')
+  assert.match(got(), /- Parcel 7$/)
+  assert.doesNotMatch(got(), /Invoice|b1 is done/)
+  assert.equal(told(), undefined)
+  // It gets the mail again.
+  h.rt.state.connectors.mail.offFor = []
+  assert.deepEqual(told(), ['Invoice 7'])
+  // One that does not work at the moment tells nothing.
+  router.pauseWatch(watch.id, 'error')
+  assert.deepEqual([told(), typeof h.rt.watchesFor('b2')[0].fails], [undefined, 'string'])
 })
 
 test('a watch that is just waking a Bot for the one time it was set for is not called broken', async (t) => {
