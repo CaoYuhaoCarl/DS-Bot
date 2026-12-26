@@ -910,7 +910,7 @@ export function install(rt) {
     const key = modelRouteKey(route.provider, route.model)
     const outputCap = Number.isInteger(maxOutputTokens) && maxOutputTokens > 0 ? maxOutputTokens : undefined
     const explicitRouteMaxTokens = Number.isInteger(route?.maxTokens) && route.maxTokens > 0 ? route.maxTokens : undefined
-    const applyLearned = (resolved, observedDeclared, observedDeclaredMaxTokens, effectiveMaxTokens = explicitRouteMaxTokens) => {
+    const applyLearned = (resolved, observedDeclared, observedDeclaredMaxTokens, effectiveMaxTokens = explicitRouteMaxTokens, fallbackExplicitMaxTokens = undefined) => {
       if (key !== undefined && observedDeclared !== undefined) lastDeclared.set(key, observedDeclared)
       if (key !== undefined && observedDeclaredMaxTokens !== undefined) lastDeclaredMaxTokens.set(key, observedDeclaredMaxTokens)
       const entry = learnedEntryOf(route.provider, route.model, {
@@ -966,9 +966,12 @@ export function install(rt) {
       const baseUsable = nextWindow - nextReserve >= MIN_LEARNED_WINDOW
         ? nextWindow - nextReserve
         : Math.floor(nextWindow / 2)
-      const scopedCeiling = effectiveMaxTokens === undefined
-        ? entry.defaultInputCeiling
-        : entry.explicitInputCeilings?.get(effectiveMaxTokens)
+      const defaultScoped = effectiveMaxTokens === undefined ? entry.defaultInputCeiling : undefined
+      const explicitKey = effectiveMaxTokens ?? fallbackExplicitMaxTokens
+      const explicitScoped = explicitKey !== undefined ? entry.explicitInputCeilings?.get(explicitKey) : undefined
+      const scopedCeiling = defaultScoped !== undefined && explicitScoped !== undefined
+        ? Math.min(defaultScoped, explicitScoped)
+        : (defaultScoped ?? explicitScoped)
       const estimateCeiling = !useInputEstimateAsWindow ? inputEstimate : undefined
       const candidateCeiling = scopedCeiling !== undefined && estimateCeiling !== undefined
         ? Math.min(scopedCeiling, estimateCeiling)
@@ -1047,13 +1050,18 @@ export function install(rt) {
     // When `outputCap` does not prove a reduction below a known larger default output
     // budget (i.e. `declaredMaxTokens` is undeclared/synthetic or already <= `outputCap`),
     // keep `effectiveMaxTokens` undefined so learned default-route gateway ceilings still
-    // apply to capped one-shot reviews.
+    // apply, while ALSO checking `explicitInputCeilings` for the exact budget `oneShot`
+    // sends (`sentCappedMaxTokens`) and taking the tighter bound when both exist.
+    const sentCappedMaxTokens = outputCap !== undefined
+      ? (validReserve > 0 ? validReserve : outputCap)
+      : undefined
     const effectiveMaxTokens = outputCap !== undefined
       ? (explicitRouteMaxTokens !== undefined
           ? Math.min(explicitRouteMaxTokens, outputCap)
           : (declaredMaxTokens === null || declaredMaxTokens <= outputCap ? undefined : outputCap))
       : explicitRouteMaxTokens
-    return applyLearned(baseResolved, validDeclared, declaredMaxTokens, effectiveMaxTokens)
+    const fallbackExplicitMaxTokens = effectiveMaxTokens === undefined ? sentCappedMaxTokens : undefined
+    return applyLearned(baseResolved, validDeclared, declaredMaxTokens, effectiveMaxTokens, fallbackExplicitMaxTokens)
   }
 
   async function linesForSession(session, { route, info, checkRatio = config.checkRatio, checkTokens = config.checkTokens, cacheMs = DEFAULT_CACHE_MS } = {}) {

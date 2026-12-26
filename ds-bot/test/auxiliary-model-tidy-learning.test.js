@@ -1257,6 +1257,36 @@ test('resolveWindow preserves learned defaultInputCeiling when defaultMaxTokens 
 
   // Inferred defaultInputCeiling = floor(20_000 * 0.9) = 18_000 MUST still apply under SUMMARY_MAX_TOKENS cap!
   assert.equal(await env.rt.usableWindowFor(b2, { includeAuxiliary: true }), 18_000)
+
+  // Also test an undeclared-defaultMaxTokens model where ONLY an explicit 16,384 ceiling is learned
+  // (no defaultInputCeiling), and then verify that when BOTH exist, the tighter bound wins.
+  const explicitOnlyEnv = start({
+    modelInfo: (provider, model) => (
+      provider === 'openai' && model === 'gpt-mini'
+        ? { context: { contextWindow: 128_000 } }
+        : { context: { contextWindow: 128_000 }, defaultMaxTokens: 64_000 }
+    ),
+  })
+  t.after(() => explicitOnlyEnv.stop())
+  await explicitOnlyEnv.call('state')
+  assert.equal((await explicitOnlyEnv.call('set-prefs', { auxiliaryModel: 'openai/gpt-mini' })).ok, true)
+
+  const b2Explicit = explicitOnlyEnv.rt.botOf('b2')
+  assert.equal(await explicitOnlyEnv.rt.usableWindowFor(b2Explicit, { includeAuxiliary: true }), 111_616)
+
+  explicitOnlyEnv.rt.contextRuntime.learnWindowCeiling(
+    { provider: 'openai', model: 'gpt-mini', maxTokens: 16_384 },
+    { message: 'Your input tokens plus max_tokens exceed context window limit', lastInputTokens: 25_000, currentHard: 128_000, currentWindowSource: 'model-declared' },
+  )
+  // Explicit 16,384 ceiling = floor(25_000 * 0.9) = 22_500 MUST apply even without a defaultInputCeiling!
+  assert.equal(await explicitOnlyEnv.rt.usableWindowFor(b2Explicit, { includeAuxiliary: true }), 22_500)
+
+  // When a tighter defaultInputCeiling (floor(20_000 * 0.9) = 18_000) is also learned, the tighter bound wins.
+  explicitOnlyEnv.rt.contextRuntime.learnWindowCeiling(
+    { provider: 'openai', model: 'gpt-mini' },
+    { message: 'Your input tokens plus max_tokens exceed context window limit', lastInputTokens: 20_000, currentHard: 128_000, currentWindowSource: 'model-declared' },
+  )
+  assert.equal(await explicitOnlyEnv.rt.usableWindowFor(b2Explicit, { includeAuxiliary: true }), 18_000)
 })
 
 test('learning Phase 3 reviewSkill refuses cross-provider auxiliary when queuedAgentsLines contains private:true pre-toggle records', async (t) => {
