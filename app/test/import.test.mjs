@@ -677,6 +677,21 @@ describe('importTeam', () => {
       const dest7 = newHome(join(pluginRoot, 'bare-slot-refs'))
       await importTeam({ from: srcBareSlotRefs, to: dest7.to, workspace: dest7.workspace })
       assert.equal(readJson(join(dest7.to, 'bot', 'state.json')).plugins.slots.browser, 'builtin:bot-browser')
+
+      // A portable MCP browser whose bare ID collides with a legacy alias (`refs`) is preserved as MCP, not rewritten to built-in.
+      const srcMcpRefs = oldHome(join(pluginRoot, 'mcp-slot-refs'))
+      write(join(srcMcpRefs, 'bot', 'state.json'), JSON.stringify({
+        ...TEAM,
+        plugins: {
+          slots: { browser: 'refs' },
+          snapshots: { refs: { id: 'refs', kind: 'mcp', slot: 'browser', name: 'Refs MCP Browser' } },
+        },
+      }))
+      const dest8 = newHome(join(pluginRoot, 'mcp-slot-refs'))
+      await importTeam({ from: srcMcpRefs, to: dest8.to, workspace: dest8.workspace })
+      const imported8 = readJson(join(dest8.to, 'bot', 'state.json'))
+      assert.equal(imported8.plugins.slots.browser, 'refs')
+      assert.equal(imported8.plugins.snapshots.refs?.kind, 'mcp')
     } finally {
       rmSync(pluginRoot, { recursive: true, force: true })
     }

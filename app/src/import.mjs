@@ -480,10 +480,11 @@ function stripProfilePlugins(team) {
   if (plugins) {
     if (plugins.slots && typeof plugins.slots === 'object' && !Array.isArray(plugins.slots)) {
       for (const [slot, target] of Object.entries(plugins.slots)) {
+        if (isPortableSlotTarget(target)) continue
         const trimmed = typeof target === 'string' ? target.trim() : ''
         if (slot === 'browser' && LEGACY_PORTABLE_BROWSER_ACTIVE.has(trimmed)) {
           plugins.slots[slot] = trimmed === 'readonly' ? 'builtin:readonly' : 'builtin:bot-browser'
-        } else if (!isPortableSlotTarget(target)) {
+        } else {
           if (slot === 'browser' && trimmed !== '') strippedBrowserSlot = true
           delete plugins.slots[slot]
         }
