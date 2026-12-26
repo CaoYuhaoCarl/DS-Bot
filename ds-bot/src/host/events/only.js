@@ -46,12 +46,15 @@ let last = 0
 const newest = aside => Math.max(aside?.items.at(-1)?.n ?? 0, aside?.older.at(-1)?.[0] ?? 0)
 const orNothing = aside => (aside.items.length === 0 && aside.older.length === 0 ? undefined : aside)
 
-export const cleanAside = raw => orNothing({
-  items: (Array.isArray(raw?.items) ? raw.items : [])
+export function cleanAside(raw) {
+  const items = (Array.isArray(raw?.items) ? raw.items : [])
     .filter(item => Number.isSafeInteger(item?.n) && [item.id, item.key, item.title].every(part => typeof part === 'string'))
-    .map(({ n, id, key, title, by }) => ({ n, id, key, title, ...(typeof by === 'string' ? { by } : {}) })),
-  older: (Array.isArray(raw?.older) ? raw.older : []).filter(entry => Array.isArray(entry) && entry.length === 2 && entry.every(Number.isSafeInteger)),
-})
+    .map(({ n, id, key, title, by }) => ({ n, id, key, title, ...(typeof by === 'string' ? { by } : {}) }))
+  const older = (Array.isArray(raw?.older) ? raw.older : []).filter(entry => Array.isArray(entry) && entry.length === 2 && entry.every(Number.isSafeInteger))
+  // `n` goes on from what was saved.
+  last = Math.max(last, newest({ items, older }))
+  return orNothing({ items, older })
+}
 
 // What an event is about. One that only names where it comes from, as a folder does and a sender
 // that gives no thread, is about something else each time.
@@ -59,7 +62,7 @@ const keyOf = ({ entityKey, source, id, title }) => String(entityKey && ![source
 
 // The latest word on each thing.
 export function putAside(aside, event, kept = ASIDE_KEPT) {
-  last = Math.max(last, newest(aside)) + 1
+  last += 1
   const key = keyOf(event)
   const items = [...(aside?.items ?? []).filter(item => item.key !== key), { n: last, id: String(event.id), key, title: sanitizeFrameField(event.summary || event.title || event.eventType, TITLE_MAX) }]
   const older = [...aside?.older ?? [], ...items.splice(0, Math.max(0, items.length - kept)).map(({ n }) => [n, 1])]

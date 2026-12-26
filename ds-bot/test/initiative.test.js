@@ -1271,6 +1271,25 @@ test('watches a Bot sets for what it takes care of go with that', async (t) => {
   assert.deepEqual(left(), [['Chief', true]])
 })
 
+test('what the user gives and switches off in the same turn leaves no watch behind', async (t) => {
+  const host = await start(t)
+  const watch = name => host.call('watch', { kind: 'session', name, config: { botId: 'a' } })
+  const names = () => host.rt.events.router.listWatches({ isUser: true }).map(entry => [entry.name, entry.enabled])
+  host.open('b', host.userWrites('b', 'Take care of the checks'))
+  await host.call('update_bot', { duty: DUTY })
+  await watch('The checks')
+  await host.rt.updateBot('b', { duty: { on: false } })
+  await assert.rejects(watch('The builds'), /You do nothing by yourself right now/)
+  host.end('b')
+  assert.deepEqual(names(), [['The checks', false]])
+  // What they ask for later is theirs, and so is what they ask for instead.
+  host.open('b', host.userWrites('b', 'Tell me when Chief is done')); await watch('Chief'); host.end('b')
+  host.open('b', host.userWrites('b', 'Take care of the checks. No, just tell me when they are done'))
+  await host.call('update_bot', { duty: DUTY }); await host.call('update_bot', { duty: '' })
+  await watch('Once'); host.end('b')
+  assert.deepEqual(names(), [['Chief', true], ['Once', true]])
+})
+
 test('a look says what wakes the Bot already, and what it does in a folder it watches does not', async (t) => {
   const folder = mkdtempSync(join(tmpdir(), 'ds-bot-watched-'))
   t.after(() => rmSync(folder, { recursive: true, force: true }))

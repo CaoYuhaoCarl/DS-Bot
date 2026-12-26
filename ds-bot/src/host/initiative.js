@@ -291,10 +291,11 @@ export function install(rt) {
   // looks after is taken for its own doing.
   const workedSince = (botId, at) => rt.live?.get(rt.chatOf(botId))?.turn !== undefined || (endedAt.get(botId) ?? -1) >= at
 
-  // A watch set here goes with the duty: it stops when that does.
+  // A watch set here goes with the duty: it stops when that does, and is refused when the user has
+  // switched off meanwhile what they gave in this turn (`dutyEnded`).
   const watchesForDuty = (id) => {
     const turn = rt.live?.get(id)?.turn
-    return turn !== undefined && (ownTurn(id) || (givenIn.get(id) === turn && ownChatOf(id)?.duty?.on === true))
+    return turn !== undefined && (ownTurn(id) || (givenIn.get(id) === turn && ownChatOf(id)?.duty !== undefined))
   }
 
   // `resumed`: the user switched it on, said what it is, or pressed Go on.

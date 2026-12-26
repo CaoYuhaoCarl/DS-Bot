@@ -1330,7 +1330,8 @@ export function createEventRouter(rt, eventLedger, {
       // (initiative.js), also once it is the user's because they gave it a secret.
       ...(existing?.duty !== undefined ? { duty: existing.duty } : !isUser && input.duty === true && callerBotId ? { duty: callerBotId } : {}),
       ...(only.length > 0 ? { only } : {}),
-      ...(existing?.aside === undefined ? {} : { aside: existing.aside }),
+      // The titles were for whom it woke then, and may be nobody else's business.
+      ...(existing?.aside === undefined || targetKey(existing.target) !== targetKey(target) ? {} : { aside: existing.aside }),
       status,
       pauseReason,
       lastCheckedAt: existing?.lastCheckedAt ?? null,

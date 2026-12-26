@@ -20,7 +20,7 @@ import {
   resolveAndAssertSafeProbeUrl,
   resolveProbeProxyUrl,
 } from '../src/host/events/ssrf.js'
-import { asideCount, asideLines, comesWith, getsThrough, putAside, sinceTold, withoutEvent, wordsOf } from '../src/host/events/only.js'
+import { asideCount, asideLines, cleanAside, comesWith, getsThrough, putAside, sinceTold, withoutEvent, wordsOf } from '../src/host/events/only.js'
 import { isQuietNow } from '../src/host/events/router.js'
 import { fakeAttachments, fakeContext } from './fake-ctx.js'
 import { selfSigned } from './fixtures/self-signed.mjs'
@@ -362,6 +362,10 @@ test('the words of a watch: where they count, and what is kept of the rest', () 
   assert.deepEqual([busy.items.length, busy.older.length, asideCount(busy), asideLines(busy).at(-1)], [3, 100, 5000, '- and 4997 older'])
   assert.equal(sinceTold(busy, busy), undefined)
   assert.equal(asideCount(sinceTold(all(busy, 3, 'a', 'b', 'c', 'd', 'e'), busy)), 5)
+  // What was saved goes on where it was, also when something new comes in while it is told.
+  const saved = cleanAside(JSON.parse(JSON.stringify({ items: [{ n: 9e6, id: 'e1', key: '1', title: '1 opened' }], older: [[7, 3]] })))
+  assert.deepEqual(list(saved), ['- 1 opened', '- and 3 older'])
+  assert.deepEqual(list(sinceTold(all(sinceTold(saved, saved), 9, '2'), saved)), ['- 2'])
   // Not even when more comes in while a message goes out than is told apart: rather one too many.
   let flood = first
   for (let i = 0; i < 300; i += 1) flood = putAside(flood, { id: `f${i}`, title: `Mail ${i}` }, 3)
@@ -566,6 +570,11 @@ test('what a watch held back is listed until the Bot has it, and not before it i
   await sent
   assert.equal(h.followups.length, 1)
   assert.deepEqual(titles(), ['Order 2 came back'])
+  // They stay when the watch is changed, but do not go to somebody else with it.
+  router.saveWatch({ id: picky.id, name: 'Shop', only: ['refund', 'returned'] }, { isUser: true })
+  assert.deepEqual(titles(), ['Order 2 came back'])
+  router.saveWatch({ id: picky.id, target: { kind: 'room', roomId: 'r1' } }, { isUser: true })
+  assert.equal(titles(), undefined)
 })
 
 test('a watch that is just waking a Bot for the one time it was set for is not called broken', async (t) => {
