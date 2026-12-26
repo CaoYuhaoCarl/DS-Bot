@@ -1,7 +1,7 @@
 // Regression tests for routing periodic background `memory-tidy` and `learning`
 // LLM calls through privacy-fenced `state.prefs.auxiliaryModel` (`auxiliaryShot`).
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -1232,4 +1232,141 @@ test('resolveWindow preserves learned default-route gateway ceiling when maxOutp
     'oversized ~25k review must bypass auxiliary directly to primary once gateway 16k ceiling is learned',
   )
   assert.equal(env.warnings.some(line => /auxiliary model/.test(line)), false)
+})
+
+test('resolveWindow preserves learned defaultInputCeiling when defaultMaxTokens is undeclared (null)', async (t) => {
+  const env = start({
+    modelInfo: (provider, model) => (
+      provider === 'openai' && model === 'gpt-mini'
+        ? { context: { contextWindow: 128_000 } }
+        : { context: { contextWindow: 128_000 }, defaultMaxTokens: 64_000 }
+    ),
+  })
+  t.after(() => env.stop())
+  await env.call('state')
+  assert.equal((await env.call('set-prefs', { auxiliaryModel: 'openai/gpt-mini' })).ok, true)
+
+  const b2 = env.rt.botOf('b2')
+  // Prime lastDeclared / lastDeclaredMaxTokens (null) before teaching an unparsed combined cliff.
+  assert.equal(await env.rt.usableWindowFor(b2, { includeAuxiliary: true }), 111_616)
+
+  env.rt.contextRuntime.learnWindowCeiling(
+    { provider: 'openai', model: 'gpt-mini' },
+    { message: 'Your input tokens plus max_tokens exceed context window limit', lastInputTokens: 20_000, currentHard: 128_000, currentWindowSource: 'model-declared' },
+  )
+
+  // Inferred defaultInputCeiling = floor(20_000 * 0.9) = 18_000 MUST still apply under SUMMARY_MAX_TOKENS cap!
+  assert.equal(await env.rt.usableWindowFor(b2, { includeAuxiliary: true }), 18_000)
+})
+
+test('learning Phase 3 reviewSkill refuses cross-provider auxiliary when queuedAgentsLines contains private:true pre-toggle records', async (t) => {
+  const folder = realpathSync(makeProjectDir(t, '# Project Rules\n- Always run tests.\n'))
+  const seed = makeTeam()
+  seed.bots.b2.workDir = folder
+  seed.bots.b3.workDir = folder
+
+  // Exact 6-step end-to-end path:
+  // 1. Pre-toggle Private Bot b2 left a substantive non-signal turn in `signalCarry.b2` tagged `private: true`.
+  // 2. User toggled b2 to non-private (`seed.bots.b2.private` is unset); b3 holds an open agents proposal for `folder`.
+  // 3. Turn 1 for b2 moves `signalCarry.b2` into `agentsPending[folder]` (preserving `private: true`), Phase 2 skips
+  //    because of b3's open proposal, and Phase 3 `reviewSkill` receives `queuedAgentsLines` containing the private record
+  //    while current `records` itself has NO `private: true` entries!
+  const cleanTurn1 = [
+    { event: { seq: 10, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Summarize weekly metrics in a three-column markdown table.' }] } } },
+    { event: { seq: 11, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Done, formatted as a three-column table.' }] } } } },
+  ]
+  const replies = [
+    JSON.stringify({ action: 'none', reason: 'stayed on primary for private queued line' }),
+    JSON.stringify({ action: 'none', reason: 'same-provider auxiliary allowed' }),
+  ]
+  const history = { b2: [...cleanTurn1] }
+  const env = start({
+    seed,
+    replies,
+    history,
+    learningSeed: {
+      pending: { b2: ['b2'] },
+      proposals: {
+        'p-open-agents': {
+          id: 'p-open-agents',
+          kind: 'agents',
+          botId: 'b3',
+          folder,
+          edits: [{ op: 'add', text: 'Keep builds green.' }],
+          createdAt: 1,
+        },
+      },
+      signalCarry: {
+        b2: {
+          count: 1,
+          at: Date.now(),
+          records: [
+            {
+              text: 'User: PRIVATE_PRE_TOGGLE_SECRET_RULE: never export customer ledger.',
+              owner: true,
+              private: true,
+              time: 1,
+              seq: 1,
+              sessionId: 'b2',
+            },
+          ],
+        },
+      },
+    },
+  })
+  t.after(() => env.stop())
+  await env.call('state')
+  assert.equal((await env.call('set-prefs', { auxiliaryModel: 'openai/gpt-mini' })).ok, true)
+
+  await env.rt.learningRun()
+  assert.equal(env.requests.length, 1)
+  assert.match(promptOf(env.requests[0]), /<<< queued-agents-work[\s\S]*PRIVATE_PRE_TOGGLE_SECRET_RULE/)
+  assert.equal(
+    routeOf(env.requests[0]),
+    'deepseek/v4',
+    'Phase 3 reviewSkill must NOT send private:true queuedAgentsLines to cross-provider auxiliaryModel',
+  )
+
+  // Same-provider auxiliary (deepseek/flash) IS still allowed with the same private queued line.
+  const sameProviderEnv = start({
+    seed,
+    replies: [JSON.stringify({ action: 'none', reason: 'same-provider auxiliary allowed' })],
+    history: { b2: [...cleanTurn1] },
+    learningSeed: {
+      pending: { b2: ['b2'] },
+      proposals: {
+        'p-open-agents': {
+          id: 'p-open-agents',
+          kind: 'agents',
+          botId: 'b3',
+          folder,
+          edits: [{ op: 'add', text: 'Keep builds green.' }],
+          createdAt: 1,
+        },
+      },
+      signalCarry: {
+        b2: {
+          count: 1,
+          at: Date.now(),
+          records: [
+            {
+              text: 'User: PRIVATE_PRE_TOGGLE_SECRET_RULE: never export customer ledger.',
+              owner: true,
+              private: true,
+              time: 1,
+              seq: 1,
+              sessionId: 'b2',
+            },
+          ],
+        },
+      },
+    },
+  })
+  t.after(() => sameProviderEnv.stop())
+  await sameProviderEnv.call('state')
+  assert.equal((await sameProviderEnv.call('set-prefs', { auxiliaryModel: 'deepseek/flash' })).ok, true)
+  await sameProviderEnv.rt.learningRun()
+  assert.equal(sameProviderEnv.requests.length, 1)
+  assert.match(promptOf(sameProviderEnv.requests[0]), /<<< queued-agents-work[\s\S]*PRIVATE_PRE_TOGGLE_SECRET_RULE/)
+  assert.equal(routeOf(sameProviderEnv.requests[0]), 'deepseek/flash')
 })

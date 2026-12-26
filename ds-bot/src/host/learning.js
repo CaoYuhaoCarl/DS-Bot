@@ -846,7 +846,7 @@ export function install(rt) {
     return rt.auxiliaryShot(bot, system, text, tag, options)
   }
 
-  async function reviewSkill(bot, records, { agentsMd, pendingAgentsEdits = [], queuedAgentsLines = [], instructions, memoryLines = [], signal } = {}) {
+  async function reviewSkill(bot, records, { agentsMd, pendingAgentsEdits = [], queuedAgentsLines = [], instructions, memoryLines = [], signal, privacyRestricted: extraPrivacyRestricted = false } = {}) {
     const skills = skillsOf()
     const learned = learnedOf(bot)
     const teamLearnedCount = teamLearnedCountOf(skills)
@@ -885,10 +885,12 @@ export function install(rt) {
       language: writtenIn(ownerBodies(records), rt.uiLanguage?.()),
       limit: settings.learnedMax,
     })
-    // Fail closed if any team-wide declined skill included in the prompt came from a
-    // Private Bot (or cannot be proven to belong to a live non-private Bot) so Private
-    // Bot declined skill proposals never cross providers via auxiliaryModel.
-    const privacyRestricted = isPrivateOrArchivedPrivate(bot.id)
+    // Fail closed if any team-wide declined skill or queued AGENTS.md context included in
+    // the prompt came from a Private Bot (or cannot be proven to belong to a live
+    // non-private Bot) so Private Bot utterances/proposals never cross providers via
+    // auxiliaryModel.
+    const privacyRestricted = Boolean(extraPrivacyRestricted)
+      || isPrivateOrArchivedPrivate(bot.id)
       || records.some(item => item?.private === true || isPrivateOrArchivedPrivate(item?.botId))
       || declinedSkills.some(isDeclinePrivacyRestricted)
     const isValidSkillReply = (raw) => {
@@ -1613,28 +1615,39 @@ export function install(rt) {
           await rt.loadSecrets?.()
           if (stopped) return made
           if (!active() || rt.groupVaultUnavailable?.() === true) break
-          const pendingAgentsEdits = Object.values(store.proposals)
+          const pendingAgentsProposals = Object.values(store.proposals)
             .filter(entry => entry.kind === 'agents'
               && authorizedFolders.has(entry.folder)
               && (entry.botId === bot.id || !isPrivateOrArchivedPrivate(entry.botId)))
+          const pendingAgentsEdits = pendingAgentsProposals
             .flatMap(entry => (entry.edits ?? []).map(edit => ({
               ...edit,
               text: scrubReference(edit.text ?? ''),
               old: scrubReference(edit.old ?? ''),
             })))
-          const queuedAgentsLines = Object.entries(store.agentsPending)
+          const queuedAgentsItems = Object.entries(store.agentsPending)
             .filter(([qKey, q]) => {
               const qFolder = agentsQueueFolder(qKey, q)
               if (!authorizedFolders.has(qFolder)) return false
               return !isPrivateAgentsQueue(qKey, q) || q?.botId === bot.id
             })
-            .flatMap(([, q]) => (q?.records ?? []).filter(item =>
-              isOwnerRecord(item)
-              && (item.botId === bot.id || (item.private !== true && !isPrivateOrArchivedPrivate(item.botId))),
-            ))
-            .map(item => scrubReference(item.text).trim())
-            .filter(Boolean)
+            .flatMap(([qKey, q]) => {
+              const fromPrivateQueue = isPrivateAgentsQueue(qKey, q)
+              return (q?.records ?? [])
+                .filter(item =>
+                  isOwnerRecord(item)
+                  && (item.botId === bot.id || (item.private !== true && !isPrivateOrArchivedPrivate(item.botId))),
+                )
+                .map(item => ({
+                  text: scrubReference(item.text).trim(),
+                  private: fromPrivateQueue || item.private === true || isPrivateOrArchivedPrivate(item.botId),
+                }))
+            })
+            .filter(item => Boolean(item.text))
             .slice(-12)
+          const queuedAgentsLines = queuedAgentsItems.map(item => item.text)
+          const queuedContextPrivate = pendingAgentsProposals.some(entry => entry?.private === true || isPrivateOrArchivedPrivate(entry?.botId))
+            || queuedAgentsItems.some(item => item.private)
           const proposal = await reviewSkill(bot, records, {
             agentsMd,
             pendingAgentsEdits,
@@ -1642,6 +1655,7 @@ export function install(rt) {
             instructions,
             memoryLines,
             signal,
+            privacyRestricted: queuedContextPrivate,
           })
           if (stopped) return made
           if (!active()) break
