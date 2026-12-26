@@ -389,7 +389,20 @@ export function installTidy(rt, memory) {
         const needsExpand = expandedSelection !== undefined
         const isGroup = job.scope.kind === 'group'
         if (!needsExpand && !isGroup) return {}
-        let expandedPrimary
+        // Pre-redact expanded group prompts eagerly BEFORE the auxiliary call starts,
+        // matching startSummary/memoryAsk's pre-redaction invariant so mid-flight group
+        // deletion never builds an unredacted fallback prompt from raw group entries.
+        let expandedPrimary = isGroup && needsExpand
+          ? (() => {
+            const raw = tidyRequest({
+              ...baseTidyArgs,
+              entries: expandedSelection.selected,
+              omitted: expandedSelection.omitted,
+              ...(includeProfile ? { role, instructions } : {}),
+            })
+            return mask?.(raw) ?? raw
+          })()
+          : undefined
         let expandedCross
         const getExpandedPrimary = () => {
           if (expandedPrimary === undefined) {
@@ -428,14 +441,17 @@ export function installTidy(rt, memory) {
             } : {}),
           } : {}),
           fallbackText: async ({ afterAuxiliary } = {}) => {
-            const baseText = needsExpand ? getExpandedPrimary() : primaryText
-            let nextText = baseText
             if (isGroup && afterAuxiliary) {
               await rt.loadSecrets?.()
               if (rt.groupVaultUnavailable?.()) throw new Error('Group secret vault locked during memory tidy.')
-              if (!rt.roomOf || rt.roomOf(job.scope.roomId) !== undefined) {
-                nextText = memory.groupMemoryMask(job.scope.roomId)?.(baseText) ?? baseText
+              if (rt.roomOf && rt.roomOf(job.scope.roomId) === undefined) {
+                throw Object.assign(new Error('Group deleted during memory tidy.'), { code: 'MEMORY_GROUP_DELETED' })
               }
+            }
+            const baseText = needsExpand ? getExpandedPrimary() : primaryText
+            let nextText = baseText
+            if (isGroup && afterAuxiliary) {
+              nextText = memory.groupMemoryMask(job.scope.roomId)?.(baseText) ?? baseText
             }
             if (needsExpand) {
               selected = expandedSelection.selected
@@ -469,6 +485,7 @@ export function installTidy(rt, memory) {
       try {
         reply = await runShot(job.keeper, tidySystem({ who: job.who, max, scopeKind: job.scope.kind, profileChanged }), maskedRequest, { sessionId: job.scope.kind === 'bot' ? rt.chatOf(job.keeper.id) : job.scope.kind === 'group' ? job.scope.roomId : rt.chatOf(job.keeper.id), kind: 'memory', cacheKey: tidyCacheKey }, shotOptions)
       } catch (error) {
+        if (error?.code === 'MEMORY_GROUP_DELETED') return
         if (error?.code === 'MEMORY_CROSS_PROVIDER_SKIPPED') {
           skippedCrossProvider = true
           crossProviderUsed = true

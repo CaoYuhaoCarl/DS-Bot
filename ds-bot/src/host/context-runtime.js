@@ -908,6 +908,7 @@ export function install(rt) {
     const route = await resolveRoute(target, explicitRoute)
     if (!route?.provider || !route?.model) return undefined
     const key = modelRouteKey(route.provider, route.model)
+    const local = isLocalProvider(route.provider)
     const outputCap = Number.isInteger(maxOutputTokens) && maxOutputTokens > 0 ? maxOutputTokens : undefined
     const explicitRouteMaxTokens = Number.isInteger(route?.maxTokens) && route.maxTokens > 0 ? route.maxTokens : undefined
     const applyLearned = (resolved, observedDeclared, observedDeclaredMaxTokens, effectiveMaxTokens = explicitRouteMaxTokens, fallbackExplicitMaxTokens = undefined) => {
@@ -931,9 +932,12 @@ export function install(rt) {
       const inputEstimate = entry.inputEstimate
       const tightenByLimit = limitWindow !== undefined && (currentWindow === undefined || limitWindow < currentWindow)
       const windowAfterLimit = tightenByLimit ? limitWindow : currentWindow
-      const reserveAfterLimit = tightenByLimit && windowAfterLimit - currentReserve < MIN_LEARNED_WINDOW
-        ? Math.ceil(windowAfterLimit / 2)
+      const effectiveBaseReserve = !local && tightenByLimit && outputCap !== undefined && currentReserve === 0
+        ? outputCap
         : currentReserve
+      const reserveAfterLimit = tightenByLimit && windowAfterLimit - effectiveBaseReserve < MIN_LEARNED_WINDOW
+        ? Math.ceil(windowAfterLimit / 2)
+        : effectiveBaseReserve
       const usableAfterLimit = windowAfterLimit - reserveAfterLimit >= MIN_LEARNED_WINDOW
         ? windowAfterLimit - reserveAfterLimit
         : Math.floor(windowAfterLimit / 2)
@@ -967,15 +971,14 @@ export function install(rt) {
         ? nextWindow - nextReserve
         : Math.floor(nextWindow / 2)
       const defaultScoped = effectiveMaxTokens === undefined
-        ? entry.defaultInputCeiling
-        : (entry.limitWindow === undefined
-            && entry.defaultInputCeiling !== undefined
+        || (entry.limitWindow === undefined
             && explicitRouteMaxTokens === undefined
             && outputCap !== undefined
-            && declaredMaxTokens !== null
-            && effectiveMaxTokens < declaredMaxTokens
-            ? entry.defaultInputCeiling + (declaredMaxTokens - effectiveMaxTokens)
-            : undefined)
+            && observedDeclaredMaxTokens !== undefined
+            && observedDeclaredMaxTokens !== null
+            && effectiveMaxTokens < observedDeclaredMaxTokens)
+        ? entry.defaultInputCeiling
+        : undefined
       const explicitKey = effectiveMaxTokens ?? fallbackExplicitMaxTokens
       const explicitScoped = explicitKey !== undefined ? entry.explicitInputCeilings?.get(explicitKey) : undefined
       const scopedCeiling = defaultScoped !== undefined && explicitScoped !== undefined
@@ -1002,7 +1005,6 @@ export function install(rt) {
       }
     }
     const configuredWindow = Number.isInteger(config.contextWindow) && config.contextWindow > 0 ? config.contextWindow : undefined
-    const local = isLocalProvider(route.provider)
     if (local) {
       const localContext = sid === undefined ? undefined : rt.localAgentContext?.(sid)
       const reported = Number.isFinite(localContext?.size) && localContext.size > 0 ? localContext.size : undefined

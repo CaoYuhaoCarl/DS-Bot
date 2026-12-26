@@ -1645,7 +1645,7 @@ export function install(rt) {
           const pendingAgentsProposals = Object.values(store.proposals)
             .filter(entry => entry.kind === 'agents'
               && authorizedFolders.has(entry.folder)
-              && (entry.botId === bot.id || !isPrivateOrArchivedPrivate(entry.botId)))
+              && (entry.botId === bot.id || (entry.private !== true && !isPrivateOrArchivedPrivate(entry.botId))))
           const pendingAgentsEdits = pendingAgentsProposals
             .flatMap(entry => (entry.edits ?? []).map(edit => ({
               ...edit,

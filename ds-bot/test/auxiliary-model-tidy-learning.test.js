@@ -1707,7 +1707,7 @@ test('learning reviewSkill and reviewAgents omit Bot instructions on cross-provi
   assert.match(promptOf(env.requests[2]), /SECRET_PROVIDER_SCOPED_INSTRUCTION_MARKER/)
 })
 
-test('resolveWindow preserves conservative defaultInputCeiling delta when declaredMaxTokens exceeds maxOutputTokens and limitWindow is unknown', async (t) => {
+test('resolveWindow preserves conservative defaultInputCeiling when declaredMaxTokens exceeds maxOutputTokens and limitWindow is unknown, and reserves outputCap on learned limitWindow for undeclared models', async (t) => {
   const env = start({
     modelInfo: (provider, model) => (
       provider === 'openai' && model === 'gpt-mini'
@@ -1719,8 +1719,10 @@ test('resolveWindow preserves conservative defaultInputCeiling delta when declar
   await env.call('state')
   assert.equal((await env.call('set-prefs', { auxiliaryModel: 'openai/gpt-mini' })).ok, true)
 
-  // Record an unparsed combined input+output overflow on default route (no numeric limitWindow, defaultMaxTokens=32,768).
+  // Record an unparsed combined input+output overflow on default route (no numeric limitWindow, no parsedReserve).
   // floor(10,000 * 0.9) = 9,000 -> defaultInputCeiling = 9,000.
+  // Without proof the gateway reserved declaredMaxTokens, usable window stays conservatively bounded at 9,000
+  // (neither relaxing to 25,384 nor jumping to 111,616).
   env.rt.contextRuntime.learnWindowCeiling(
     { provider: 'openai', model: 'gpt-mini' },
     {
@@ -1728,11 +1730,107 @@ test('resolveWindow preserves conservative defaultInputCeiling delta when declar
       lastInputTokens: 10_000,
     },
   )
+  assert.equal(await env.rt.usableWindowFor(env.rt.botOf('b2'), { includeAuxiliary: true }), 9_000)
 
-  // With maxOutputTokens = 16,384 (< declaredMaxTokens 32,768), reducing output frees at most 32,768 - 16,384 = 16,384 tokens,
-  // so usable window must be bounded by 9,000 + 16,384 = 25,384 instead of jumping to 111,616!
-  const capped = await env.rt.usableWindowFor(env.rt.botOf('b2'), { includeAuxiliary: true })
-  assert.equal(capped, 25_384)
+  // Uncataloged model with no declared contextWindow/defaultMaxTokens learns a 32,768 parsed limitWindow:
+  // usableWindowFor must still subtract SUMMARY_MAX_TOKENS (16,384) -> 16,384, NOT 32,768!
+  const envUndeclared = start({
+    modelInfo: (provider, model) => (
+      provider === 'openai' && model === 'gpt-mini'
+        ? {}
+        : { context: { contextWindow: 128_000 }, defaultMaxTokens: 64_000 }
+    ),
+  })
+  t.after(() => envUndeclared.stop())
+  await envUndeclared.call('state')
+  assert.equal((await envUndeclared.call('set-prefs', { auxiliaryModel: 'openai/gpt-mini' })).ok, true)
+  envUndeclared.rt.contextRuntime.learnWindowCeiling(
+    { provider: 'openai', model: 'gpt-mini' },
+    { message: 'This model\'s maximum context length is 32768 tokens.' },
+  )
+  assert.equal(await envUndeclared.rt.usableWindowFor(envUndeclared.rt.botOf('b2'), { includeAuxiliary: true }), 16_384)
+})
+
+test('group tidy aborts fallback without leaking expanded entries if group is deleted while auxiliary call is in flight', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-aux-tidy-del-group-'))
+  seedMemoryFile(join(home, 'memory', 'groups', 'r_del'), 'MEMORY.md', makeMemoryLines('gx', 18, 450))
+  const seed = makeTeam({
+    rooms: {
+      r_del: {
+        id: 'r_del',
+        name: 'Ephemeral Group',
+        named: true,
+        members: ['m1', 'b2'],
+        admin: 'm1',
+        mode: 'everyone',
+        notice: '',
+        sessions: { m1: 'g-del-m1', b2: 'g-del-b2' },
+        seq: 1,
+        log: [{ who: 'User', text: 'Shared group notes.', seq: 1 }],
+      },
+    },
+  })
+  let envRef
+  const env = start({
+    home,
+    seed,
+    modelInfo: (provider, model) => (
+      provider === 'openai' && model === 'gpt-mini'
+        ? { context: { contextWindow: 8_000 }, defaultMaxTokens: 1_000 }
+        : { context: { contextWindow: 128_000 }, defaultMaxTokens: 4_000 }
+    ),
+    replies: async () => {
+      // Simulate the group being deleted mid-flight before the auxiliary call fails.
+      await envRef.call('delete-room', { id: 'r_del' })
+      throw new Error('503 auxiliary failed while group was deleted')
+    },
+  })
+  envRef = env
+  t.after(() => env.stop())
+  await env.call('state')
+  assert.equal((await env.call('set-prefs', { auxiliaryModel: 'openai/gpt-mini' })).ok, true)
+
+  await env.rt.tidyMemoryNow('group:r_del')
+  // Only the initial trimmed auxiliary attempt ran; fallback MUST abort when the group was deleted mid-flight!
+  assert.equal(env.requests.length, 1)
+  assert.equal(routeOf(env.requests[0]), 'openai/gpt-mini')
+  assert.match(promptOf(env.requests[0]), /other entries are not included in this pass/)
+})
+
+test('Phase 3 reviewSkill excludes private:true pending AGENTS.md proposals from other Public Bots', async (t) => {
+  const folder = realpathSync(makeProjectDir(t, '# Shared Project\n- Keep builds green.\n'))
+  const seed = makeTeam()
+  seed.bots.b2.workDir = folder
+  seed.bots.b3.workDir = folder
+  const env = start({
+    seed,
+    replies: [
+      JSON.stringify({ action: 'none', reason: 'b3 saw neither private-origin proposal nor private taint' }),
+    ],
+    history: { b3: [...DEFAULT_CHAT] },
+    learningSeed: {
+      proposals: {
+        'p-priv-origin-agents': {
+          id: 'p-priv-origin-agents',
+          kind: 'agents',
+          botId: 'b2',
+          private: true,
+          folder,
+          edits: [{ op: 'add', text: '- PRIVATE_ORIGIN_AGENT_EDIT_DO_NOT_LEAK' }],
+          at: 1,
+        },
+      },
+    },
+  })
+  t.after(() => env.stop())
+  await env.call('state')
+  assert.equal((await env.call('set-prefs', { auxiliaryModel: 'openai/gpt-mini' })).ok, true)
+
+  await finishTurn(env.ctx, 'b3')
+  await env.rt.learningRun()
+  assert.equal(env.requests.length, 1)
+  assert.equal(routeOf(env.requests[0]), 'openai/gpt-mini', 'b3 must not be tainted by another Bot\'s private:true agents proposal')
+  assert.doesNotMatch(promptOf(env.requests[0]), /PRIVATE_ORIGIN_AGENT_EDIT_DO_NOT_LEAK/)
 })
 
 test('isValidTidyReply rejects nonexistent about topics and topic-to-topic moves while allowing move-then-about', () => {
