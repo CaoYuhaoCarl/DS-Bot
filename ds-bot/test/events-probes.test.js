@@ -20,7 +20,7 @@ import {
   resolveAndAssertSafeProbeUrl,
   resolveProbeProxyUrl,
 } from '../src/host/events/ssrf.js'
-import { asideLines, getsThrough, putAside, sinceTold, withoutEvent, wordsOf } from '../src/host/events/only.js'
+import { asideCount, asideLines, comesWith, getsThrough, putAside, sinceTold, withoutEvent, wordsOf } from '../src/host/events/only.js'
 import { isQuietNow } from '../src/host/events/router.js'
 import { fakeAttachments, fakeContext } from './fake-ctx.js'
 import { selfSigned } from './fixtures/self-signed.mjs'
@@ -334,7 +334,7 @@ test('the words of a watch: where they count, and what is kept of the rest', () 
   assert.equal(through(['area/client'], { title: 'x', meta: { labels: ['bug', 'Area/Client'] } }), true)
   assert.equal(through(['carol'], { title: 'x', source: { actor: 'Carol' } }), true)
 
-  const said = (key, title, time) => ({ id: title, entityKey: key, title, time })
+  const said = (key, title) => ({ id: title, entityKey: key, title })
   const list = aside => aside && asideLines(aside)
   const all = (aside, kept, ...titles) => titles.reduce((into, title) => putAside(into, said(title[0], title), kept), aside)
   const shown = all(undefined, 2, '1', '2', '3', '2 again')
@@ -344,17 +344,28 @@ test('the words of a watch: where they count, and what is kept of the rest', () 
   assert.equal(sinceTold(undefined, shown), undefined)
   assert.deepEqual(list(sinceTold(all(shown, 2, '5'), shown)), ['- 5'], 'one that was told and then pushed out is not told of again')
   // One of those that were told comes in another way meanwhile, and more than the list holds after it.
-  const meanwhile = all(withoutEvent(shown, said('3', '3 as well')), 2, '5', '6', '7')
+  const meanwhile = all(withoutEvent(comesWith(shown, said('3', '3 as well')), said('3', '3 as well')), 2, '5', '6', '7')
   assert.deepEqual(list(sinceTold(meanwhile, shown)), ['- 6', '- 7', '- and 1 older'])
   // Two messages told of the same, whichever is out first.
   const second = all(shown, 2, '5')
   for (const [one, other] of [[shown, second], [second, shown]]) assert.deepEqual(list(sinceTold(sinceTold(all(second, 2, '6', '7', '8'), one), other)), ['- 7', '- 8', '- and 1 older'])
   // An event that took its time to arrive takes off what was there before it, and nothing newer.
-  const first = putAside(undefined, said('1', '1 opened', Date.now() + 1e6))
-  const event = said('1', '1 labelled', Date.now() + 2e6)
-  assert.equal(withoutEvent(first, event), undefined)
-  assert.equal(withoutEvent(putAside(first, event), event), undefined)
-  assert.deepEqual(list(withoutEvent(putAside(first, said('1', '1 again', Date.now() + 3e6)), event)), ['- 1 again'])
+  const first = all(undefined, 9, '1 opened', '2')
+  const event = said('1', '1 labelled')
+  assert.deepEqual(list(withoutEvent(first, event)), ['- 1 opened', '- 2'])
+  assert.deepEqual(list(withoutEvent(comesWith(first, event), event)), ['- 2'])
+  assert.deepEqual(list(withoutEvent(putAside(first, event), event)), ['- 2'])
+  assert.deepEqual(list(withoutEvent(all(comesWith(first, event), 9, '1 again'), event)), ['- 2', '- 1 again'])
+  // A place that is never quiet does not make the list longer and longer.
+  let busy
+  for (let i = 0; i < 5000; i += 1) busy = putAside(busy, { id: `${i}`, title: `Mail ${i}` }, 3)
+  assert.deepEqual([busy.items.length, busy.older.length, asideCount(busy), asideLines(busy).at(-1)], [3, 100, 5000, '- and 4997 older'])
+  assert.equal(sinceTold(busy, busy), undefined)
+  assert.equal(asideCount(sinceTold(all(busy, 3, 'a', 'b', 'c', 'd', 'e'), busy)), 5)
+  // Not even when more comes in while a message goes out than is told apart: rather one too many.
+  let flood = first
+  for (let i = 0; i < 300; i += 1) flood = putAside(flood, { id: `f${i}`, title: `Mail ${i}` }, 3)
+  assert.equal(asideCount(sinceTold(flood, first)), 302)
 })
 
 test('a watch with `only` wakes for its words, and the rest comes along with the next that does', async (t) => {
@@ -542,6 +553,19 @@ test('what a watch held back is listed until the Bot has it, and not before it i
   await send('Order 2 paid', 'paid', 'two')
   assert.equal(router.getWatch(later.id).pauseReason, 'context_queue_full')
   assert.deepEqual(titles(), ['Order 2 paid'])
+  // Something newer about it comes in while one is on its way.
+  router.saveWatch({ kind: 'push', mode: 'wake', target, match: { sourceId: 'shop', eventTypes: ['sent'] } }, { isUser: true })
+  const { deliver } = h.rt
+  const sending = Promise.withResolvers()
+  const goesOn = Promise.withResolvers()
+  h.rt.deliver = async (message) => { sending.resolve(message.text); await goesOn.promise; return deliver(message) }
+  const sent = send('Order 2 sent', 'sent', 'two')
+  assert.doesNotMatch(await sending.promise, /Order 2 paid/)
+  await send('Order 2 came back', 'order', 'two')
+  goesOn.resolve()
+  await sent
+  assert.equal(h.followups.length, 1)
+  assert.deepEqual(titles(), ['Order 2 came back'])
 })
 
 test('a watch that is just waking a Bot for the one time it was set for is not called broken', async (t) => {

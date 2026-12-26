@@ -23,7 +23,7 @@ import {
   formatEventEnvelope,
 } from './envelope.js'
 import { TERMINAL_DECISION_OUTCOMES, monthKey, prevMonthKey } from './ledger.js'
-import { ASIDE_KEPT, asideCount, asideLines, cleanAside, getsThrough, putAside, sinceTold, withoutEvent, wordsOf } from './only.js'
+import { ASIDE_KEPT, asideCount, asideLines, cleanAside, comesWith, getsThrough, putAside, sinceTold, withoutEvent, wordsOf } from './only.js'
 
 const nativeRealpathSync = realpathSync.native ?? realpathSync
 
@@ -1791,15 +1791,20 @@ export function createEventRouter(rt, eventLedger, {
     if (changed) saveWatches(token)
   }
 
-  // Which watches hold back the event of a plan. They list it once the event is in the ledger, and
-  // take it off again when it reaches the same target in another way (`asideTold`).
+  // Which watches hold back the event of a plan. They list it once the event is in the ledger. What
+  // they list about something that reaches the same target in another way goes when it is there
+  // (`asideTold`).
   const quietFor = new WeakMap()
   function setAside(event, plan, { token } = {}) {
-    const ids = quietFor.get(plan)
-    if (ids === undefined) return
+    const quiet = quietFor.get(plan)
+    if (quiet === undefined) return
     quietFor.delete(plan)
+    const reached = new Set(plan.filter(entry => entry.mode !== 'notify').map(entry => entry.targetKey))
     try {
-      changeAsides(watch => (ids.has(watch.id) ? putAside(watch.aside, event, maxAsidePerWatch()) : watch.aside), { token })
+      changeAsides((watch) => {
+        if (quiet.has(watch.id)) return putAside(watch.aside, event, maxAsidePerWatch())
+        return reached.has(targetKey(watch.target)) ? comesWith(watch.aside, event) : watch.aside
+      }, { token })
     } catch (error) {
       rt.warn?.('ds-bot: what the watches of %s set aside was not saved: %s', event.source?.name || event.source?.id, error?.message ?? error)
     }
@@ -4277,7 +4282,7 @@ export function createEventRouter(rt, eventLedger, {
     mode,
   } = {}) {
     const plan = []
-    const held = new Set()
+    const quiet = new Set()
     const seenKeys = new Set()
     const primaryHandledTargets = new Set()
     const pushHandledTargets = new Set()
@@ -4303,7 +4308,7 @@ export function createEventRouter(rt, eventLedger, {
         && !claimedOneShot.has(live.id)
         && canWatchReceiveEvent(rt, live, eventPreview).allowed)
       if (receives && !getsThrough(live.only, eventPreview)) {
-        held.add(live.id)
+        quiet.add(live.id)
       } else {
         pushEntry({
           deliveryKey: dKey,
@@ -4330,7 +4335,7 @@ export function createEventRouter(rt, eventLedger, {
       if (!matchesPushFilter(w.config?.match, eventPreview)) continue
       if (!canWatchReceiveEvent(rt, w, eventPreview).allowed) continue
       if (!getsThrough(w.only, eventPreview)) {
-        held.add(w.id)
+        quiet.add(w.id)
         continue
       }
 
@@ -4374,7 +4379,7 @@ export function createEventRouter(rt, eventLedger, {
       }
     }
 
-    if (held.size > 0) quietFor.set(plan, held)
+    quietFor.set(plan, quiet)
     return plan
   }
 
