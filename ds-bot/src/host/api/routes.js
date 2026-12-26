@@ -24,7 +24,8 @@ export const MULTIMODAL_JSON_BODY_LIMIT = Math.ceil((UPLOAD_BODY_LIMIT * 4) / 3)
 // default so concurrent runtimes and parallel tests cannot exhaust each other's
 // 128 MiB quota. Note: hosting N runtimes in a single process scales the
 // aggregate in-flight body ceiling to N * INFLIGHT_BODY_BYTES_LIMIT unless
-// callers pass a shared `createBodyBudget()` instance via `createApiRoutes(rt, { bodyBudget })`.
+// callers pass a shared `createBodyBudget()` instance via `createApiRoutes(rt, { bodyBudget })`
+// or `api.install(rt, { bodyBudget })`.
 export const INFLIGHT_BODY_BYTES_LIMIT = 128 * 1024 * 1024 // 128 MiB
 // Tracks budgets that currently hold >0 in-flight bytes; entries are removed as
 // soon as they settle back to 0 so disposed/idle runtimes retain no references.

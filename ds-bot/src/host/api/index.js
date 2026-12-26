@@ -48,7 +48,7 @@ export function install(rt, deps = {}) {
   // invalid configured cap never blocks startup: it falls back to the default
   // with a warning instead.
   const sseLeases = createSseLeaseManager({ maxSseConnections: deps.maxSseConnections, warn: rt.warn })
-  const routes = createApiRoutes(rt, { auth, runs, sseClients, sseLeases })
+  const routes = createApiRoutes(rt, { auth, runs, sseClients, sseLeases, bodyBudget: deps.bodyBudget })
   const mcp = createMcpHandler({ auth, service: routes.service, bodyBudget: routes.bodyBudget })
   const openai = createOpenAiHandler({ auth, service: routes.service, runs, sseClients, sseLeases, onStateChange: rt.onSaved, bodyBudget: routes.bodyBudget })
 

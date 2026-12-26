@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -10,6 +11,7 @@ import { cleanup } from './cleanup.js'
 import { fakeContext as bootFakeContext } from './fake-ctx.js'
 import * as mcpLazy from '../src/host/mcp-lazy.js'
 import { createPrefixTracker, isSessionPrefixWarm } from '../src/host/cache-prefix.js'
+import { install as installApi } from '../src/host/api/index.js'
 import { createMcpHandler } from '../src/host/api/mcp.js'
 import { createOpenAiHandler } from '../src/host/api/openai.js'
 import { createApiRoutes, createBodyBudget, inFlightBodyBytesNow, readBodyBuffer } from '../src/host/api/routes.js'
@@ -17,13 +19,15 @@ import weixin from '../src/host/im/platforms/weixin.js'
 import {
   cleanEnv,
   createSearchDirCache,
+  findEngineExecutableForLaunch,
   findExecutable,
   isBundledExecutable,
   probeEnv,
+  probeSignIn,
   refreshSearchDirs,
   resetSearchDirCache,
 } from '../src/host/local-agents/discover.js'
-import { convertOfficeToPdf } from '../src/host/workspace-panel.js'
+import { convertOfficeToPdf, createOfficeConversionState } from '../src/host/workspace-panel.js'
 
 function tempDir(t, prefix) {
   const dir = mkdtempSync(join(tmpdir(), prefix))
@@ -244,6 +248,89 @@ test('api/routes.js body budget is scoped per runtime instance without cross-run
   await Promise.all([oaiDone1, mcpDone1, oaiDone2])
   assert.equal(routes1.inFlightBodyBytesNow(), 0)
   assert.equal(routes2.inFlightBodyBytesNow(), 0)
+
+  // api/index.js install(rt, { bodyBudget }) must forward deps.bodyBudget to
+  // createApiRoutes (and transitively to MCP and OpenAI handlers) so multi-runtime
+  // deployments can opt into a shared process-wide body budget.
+  const sharedBudget = createBodyBudget()
+  const makeGateway = async (prefix) => {
+    const home = tempDir(t, prefix)
+    const ctx = fakeContext()
+    cleanup(t, () => ctx.dispose())
+    let capturedHandler = null
+    const fakeCreateServer = (handler) => {
+      capturedHandler = handler
+      const srv = new EventEmitter()
+      srv.listen = () => { queueMicrotask(() => srv.emit('listening')) }
+      srv.address = () => ({ address: '127.0.0.1', port: 17830 })
+      srv.close = (cb) => { cb?.() }
+      return srv
+    }
+    const rt = {
+      ctx,
+      home,
+      readOnly: () => undefined,
+      state: {
+        bots: {},
+        rooms: {},
+      },
+      load: async () => {},
+      refresh: async () => {},
+      save: () => {},
+      warn: () => {},
+      onSaved: () => () => {},
+      onStoreSync: () => () => {},
+    }
+    installApi(rt, { createServer: fakeCreateServer, bodyBudget: sharedBudget })
+    await rt.apiEndpoint('api-set', { enabled: true, host: '127.0.0.1', port: 17830, openaiCompat: true })
+    const created = await rt.apiEndpoint('api-token-create', { name: 'budget-test', scopes: ['message', 'read'] })
+    return { handler: capturedHandler, token: created.token }
+  }
+  const gw1 = await makeGateway('ds-bot-api-install-1-')
+  const gw2 = await makeGateway('ds-bot-api-install-2-')
+  const makeFakeRes = () => {
+    let resolveDone
+    const done = new Promise((r) => { resolveDone = r })
+    return {
+      statusCode: 200,
+      headersSent: false,
+      writableEnded: false,
+      body: '',
+      done,
+      once() {},
+      writeHead(code) { this.statusCode = code; this.headersSent = true },
+      end(chunk) { if (chunk) this.body += String(chunk); this.writableEnded = true; resolveDone() },
+    }
+  }
+  const res1 = makeFakeRes()
+  const gwReq1 = new Readable({ read() {} })
+  gwReq1.method = 'POST'
+  gwReq1.url = '/mcp'
+  gwReq1.headers = { host: '127.0.0.1:17830', authorization: `Bearer ${gw1.token}`, 'content-length': '80' }
+  gw1.handler(gwReq1, res1)
+
+  const res2 = makeFakeRes()
+  const gwReq2 = new Readable({ read() {} })
+  gwReq2.method = 'POST'
+  gwReq2.url = '/compat/openai/v1/chat/completions'
+  gwReq2.headers = { host: '127.0.0.1:17830', authorization: `Bearer ${gw2.token}`, 'content-length': '40' }
+  gw2.handler(gwReq2, res2)
+
+  // Wait deterministically for async scrypt token verification to enter readJsonBody.
+  const deadline = Date.now() + 3000
+  while (inFlightBodyBytesNow(sharedBudget) < 120 && !res1.writableEnded && !res2.writableEnded && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  assert.equal(
+    inFlightBodyBytesNow(sharedBudget),
+    120,
+    `api/index.js must forward deps.bodyBudget to createApiRoutes/MCP/OpenAI (res1=${res1.statusCode} ${res1.body}, res2=${res2.statusCode} ${res2.body})`,
+  )
+
+  gwReq1.push(null)
+  gwReq2.push(null)
+  await Promise.all([res1.done, res2.done])
+  assert.equal(inFlightBodyBytesNow(sharedBudget), 0)
 })
 
 test('weixin.js QR login state is isolated per runtime via env.logins and clears on dispose', async () => {
@@ -295,6 +382,17 @@ test('workspace-panel.js scopes office conversion concurrency state per runtime 
     `workspace-panel.js must not declare module-level mutable runtime state (found: ${topLevelMutables.join(', ')})`,
   )
 
+  // Omitting officeConversionState must throw rather than silently creating a
+  // fresh per-call { active: 0 } counter that bypasses MAX_OFFICE_CONVERSIONS.
+  await assert.rejects(
+    convertOfficeToPdf('/virtual/missing-state.doc', '.doc', undefined, Buffer.from('x')),
+    TypeError,
+  )
+  await assert.rejects(
+    convertOfficeToPdf('/virtual/null-state.doc', '.doc', undefined, Buffer.from('x'), null),
+    TypeError,
+  )
+
   // Behavioral isolation with a controllable converter stub: exercises the real
   // active++ increment, MAX_OFFICE_CONVERSIONS (2) gate, and finally decrement.
   const deferred = () => {
@@ -302,8 +400,8 @@ test('workspace-panel.js scopes office conversion concurrency state per runtime 
     const promise = new Promise((r) => { resolve = r })
     return { promise, resolve }
   }
-  const stateA = { active: 0 }
-  const stateB = { active: 0 }
+  const stateA = createOfficeConversionState()
+  const stateB = createOfficeConversionState()
   const enteredA1 = deferred()
   const enteredA2 = deferred()
   const releaseA1 = deferred()
@@ -467,8 +565,9 @@ test('local-agents/discover.js createSearchDirCache isolates search directory ca
   const cacheA = createSearchDirCache()
   const cacheB = createSearchDirCache()
 
-  // cleanEnv() and probeEnv() accept an optional { cache } so isolated callers
-  // propagate injected searchDirs rather than reading defaultSearchDirCache.
+  // cleanEnv(), probeEnv(), and probeSignIn() (via probeEnvWithOverride) accept
+  // an optional { cache } so isolated callers propagate injected searchDirs
+  // rather than reading defaultSearchDirCache.
   const isolatedDir = tempDir(t, 'ds-bot-search-dir-')
   cacheA.found = { at: Date.now(), dirs: [isolatedDir], bundled: {} }
   const pathOf = env => env[Object.keys(env).find(k => k.toUpperCase() === 'PATH') ?? 'PATH'] ?? ''
@@ -476,6 +575,45 @@ test('local-agents/discover.js createSearchDirCache isolates search directory ca
   assert.equal(pathOf(cleanEnv({}, { cache: cacheB })).split(delimiter).includes(isolatedDir), false)
   assert.equal(pathOf(probeEnv({}, { cache: cacheA })).split(delimiter).includes(isolatedDir), true)
   assert.equal(pathOf(probeEnv({}, { cache: cacheB })).split(delimiter).includes(isolatedDir), false)
+
+  const seenWinCredPaths = []
+  const fakeSpawnWinCred = (_file, _args, opts) => {
+    seenWinCredPaths.push(pathOf(opts?.env ?? {}))
+    const child = new EventEmitter()
+    child.stdout = new Readable({ read() { this.push(null) } })
+    child.stderr = new Readable({ read() { this.push(null) } })
+    child.kill = () => {}
+    queueMicrotask(() => child.emit('close', 0, null))
+    return child
+  }
+  await probeSignIn('codex', { winCred: { target: 'nonexistent-target' } }, {
+    platform: 'win32',
+    env: {},
+    cache: cacheA,
+    spawnWinCred: fakeSpawnWinCred,
+  })
+  await probeSignIn('codex', { winCred: { target: 'nonexistent-target' } }, {
+    platform: 'win32',
+    env: {},
+    cache: cacheB,
+    spawnWinCred: fakeSpawnWinCred,
+  })
+  assert.equal(seenWinCredPaths.length, 2)
+  assert.equal(seenWinCredPaths[0].split(delimiter).includes(isolatedDir), true, 'probeSignIn must forward cache to probeEnvWithOverride')
+  assert.equal(seenWinCredPaths[1].split(delimiter).includes(isolatedDir), false, 'probeSignIn with empty cacheB must not see cacheA searchDirs')
+
+  // findEngineExecutableForLaunch forwards { cache } to refresh when provided.
+  const refreshOptsSeen = []
+  await findEngineExecutableForLaunch(
+    { command: 'codex' },
+    () => undefined,
+    {
+      platform: 'win32',
+      cache: cacheA,
+      refresh: async (opts) => { refreshOptsSeen.push(opts) },
+    },
+  )
+  assert.deepEqual(refreshOptsSeen, [{ force: true, cache: cacheA }])
   resetSearchDirCache(cacheA)
 
   await refreshSearchDirs({

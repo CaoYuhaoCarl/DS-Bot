@@ -177,7 +177,7 @@ const ALLOWED_PROFILE_PROBE_ENV = new Set(['AGY_CLI_FORCE_FILE_TOKEN_STORAGE'])
 // Builds a probe environment from sanitized host env + explicit caller/profile
 // overrides (CLAUDE_CONFIG_DIR, CODEX_HOME, MISE_OFFLINE, etc.)
 // without leaking dropped host secrets or losing PATH when overrideEnv is sparse.
-function probeEnvWithOverride(overrideEnv, extraEnv) {
+function probeEnvWithOverride(overrideEnv, extraEnv, { cache } = {}) {
   const merged = {}
   if (overrideEnv !== undefined && overrideEnv !== null && overrideEnv !== process.env) {
     for (const [key, value] of Object.entries(overrideEnv)) {
@@ -191,7 +191,7 @@ function probeEnvWithOverride(overrideEnv, extraEnv) {
       setCaseInsensitiveEnv(merged, key, String(value))
     }
   }
-  return probeEnv(merged)
+  return probeEnv(merged, { cache })
 }
 
 export function agentEnv(executable, env, { platform = process.platform, find = name => findExecutable(name, { platform, env }) } = {}) {
@@ -605,11 +605,11 @@ export function findEngineExecutable(spec, find = findExecutable) {
 }
 
 // Keep a normal launch synchronous up to spawn; only a missing Windows bundle needs I/O.
-export function findEngineExecutableForLaunch(spec, find, { platform = process.platform, refresh = refreshSearchDirs } = {}) {
+export function findEngineExecutableForLaunch(spec, find, { platform = process.platform, refresh = refreshSearchDirs, cache } = {}) {
   const path = findEngineExecutable(spec, find)
   if (path !== undefined || platform !== 'win32' || !['codex', 'claude'].includes(spec.command)) return path
   // A desktop update can remove the cached version directory between listing and launch.
-  return refresh({ force: true }).then(() => findEngineExecutable(spec, find))
+  return refresh(cache !== undefined ? { force: true, cache } : { force: true }).then(() => findEngineExecutable(spec, find))
 }
 
 // npm's shims name their runner in _prog: "%dp0%\node.exe" when one lies beside them, else "node".
@@ -830,7 +830,7 @@ export function cmdkeyHasTarget(stdout, target) {
   return false
 }
 
-async function probeWinCred({ target, targets }, { env, spawnWinCred, timeoutMs, forceKillAfterMs, maxOutputBytes, signal, deadline }) {
+async function probeWinCred({ target, targets }, { env, cache, spawnWinCred, timeoutMs, forceKillAfterMs, maxOutputBytes, signal, deadline }) {
   const list = targets ?? (target === undefined ? [] : [target])
   if (list.length === 0 || signal?.aborted) return null
   const primary = cmdkeyExecutable(env)
@@ -843,7 +843,7 @@ async function probeWinCred({ target, targets }, { env, spawnWinCred, timeoutMs,
       forceKillAfterMs,
       maxOutputBytes,
       signal,
-      env: probeEnvWithOverride(env),
+      env: probeEnvWithOverride(env, undefined, { cache }),
       spawnCommand: spawnWinCred,
     })
     if (result.error?.code === 'ENOENT' && file !== 'cmdkey.exe') continue
@@ -2205,7 +2205,7 @@ function mergeExtraEnv(base, extra) {
   return merged
 }
 
-function probeOne(executable, check, { home, platform, env, extraEnv, isolated, spawnKeychain, spawnWinCred, statFile, readFile, resolveRealPath, timeoutMs, forceKillAfterMs, maxOutputBytes, signal, deadline }) {
+function probeOne(executable, check, { home, platform, env, extraEnv, cache, isolated, spawnKeychain, spawnWinCred, statFile, readFile, resolveRealPath, timeoutMs, forceKillAfterMs, maxOutputBytes, signal, deadline }) {
   if (signal?.aborted) return Promise.resolve(null)
   const isIsolated = hasIsolatedProfileEnv(env, extraEnv, isolated)
   // Isolated profiles must read file-probe roots only from their own `extraEnv`,
@@ -2222,7 +2222,7 @@ function probeOne(executable, check, { home, platform, env, extraEnv, isolated, 
     // Windows Credential Manager stores the global default account; never attribute it to an isolated profile.
     if (isIsolated) return Promise.resolve(null)
     return platform === 'win32'
-      ? probeWinCred(check.winCred, { env, spawnWinCred, timeoutMs, forceKillAfterMs, maxOutputBytes, signal, deadline })
+      ? probeWinCred(check.winCred, { env, cache, spawnWinCred, timeoutMs, forceKillAfterMs, maxOutputBytes, signal, deadline })
       : Promise.resolve(null)
   }
   if (check.grokAuth === true) return Promise.resolve(probeGrokAuth(home, platform, fileEnv, isIsolated))
@@ -2251,7 +2251,7 @@ function probeOne(executable, check, { home, platform, env, extraEnv, isolated, 
       forceKillAfterMs,
       maxOutputBytes,
       signal,
-      env: probeEnvWithOverride(env, extraEnv),
+      env: probeEnvWithOverride(env, extraEnv, { cache }),
       spawnOptions: launch.options,
     }).then((result) => {
       if (result.timedOut || result.aborted || result.overflowed) return null
@@ -2267,11 +2267,11 @@ function probeOne(executable, check, { home, platform, env, extraEnv, isolated, 
 
 // true, false, or null when the check cannot tell. Only a CLI's status command
 // can say false; a missing credential in one store proves nothing.
-export async function probeSignIn(executable, check, { home = homedir(), platform = process.platform, env = process.env, extraEnv, isolated = false, spawnKeychain = spawn, spawnWinCred = spawn, statFile, readFile, resolveRealPath, timeoutMs = SIGN_IN_TIMEOUT_MS, forceKillAfterMs = PROBE_FORCE_KILL_AFTER_MS, maxOutputBytes = MAX_PROBE_OUTPUT_BYTES, signal } = {}) {
+export async function probeSignIn(executable, check, { home = homedir(), platform = process.platform, env = process.env, extraEnv, cache, isolated = false, spawnKeychain = spawn, spawnWinCred = spawn, statFile, readFile, resolveRealPath, timeoutMs = SIGN_IN_TIMEOUT_MS, forceKillAfterMs = PROBE_FORCE_KILL_AFTER_MS, maxOutputBytes = MAX_PROBE_OUTPUT_BYTES, signal } = {}) {
   const deadline = Date.now() + timeoutMs
   for (let current = check; current !== undefined; current = current.fallback) {
     if (signal?.aborted) return null
-    const result = await probeOne(executable, current, { home, platform, env, extraEnv, isolated, spawnKeychain, spawnWinCred, statFile, readFile, resolveRealPath, timeoutMs, forceKillAfterMs, maxOutputBytes, signal, deadline })
+    const result = await probeOne(executable, current, { home, platform, env, extraEnv, cache, isolated, spawnKeychain, spawnWinCred, statFile, readFile, resolveRealPath, timeoutMs, forceKillAfterMs, maxOutputBytes, signal, deadline })
     if (signal?.aborted) return null
     if (result !== null) return result
   }

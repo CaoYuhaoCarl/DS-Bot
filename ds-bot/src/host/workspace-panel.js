@@ -1452,7 +1452,14 @@ export function classifyOfficeError(error) {
   return 'unavailable'
 }
 
-export async function convertOfficeToPdf(inputRealPath, ext, signal, stagedInputBytes = null, officeConversionState = { active: 0 }, { loadKit } = {}) {
+export function createOfficeConversionState() {
+  return { active: 0 }
+}
+
+export async function convertOfficeToPdf(inputRealPath, ext, signal, stagedInputBytes = null, officeConversionState, { loadKit } = {}) {
+  if (!officeConversionState || typeof officeConversionState.active !== 'number' || !Number.isFinite(officeConversionState.active)) {
+    throw new TypeError('convertOfficeToPdf requires an officeConversionState created by createOfficeConversionState()')
+  }
   if (signal?.aborted) throw Object.assign(new Error('Conversion cancelled'), { code: 'bot/aborted' })
   if (officeConversionState.active >= MAX_OFFICE_CONVERSIONS) {
     return { status: 'unavailable', reason: 'busy', error: 'Office preview is busy' }
@@ -1751,7 +1758,7 @@ export function install(rt, hooks = {}) {
   let disposed = false
   let orphanWatchTimer = null
   // Per-runtime LibreOffice concurrency counter (see `MAX_OFFICE_CONVERSIONS`).
-  const officeConversionState = { active: 0 }
+  const officeConversionState = createOfficeConversionState()
 
   const rootKeyOf = (root) => {
     const plat = typeof rt.watchPlatform === 'string' ? rt.watchPlatform : process.platform
