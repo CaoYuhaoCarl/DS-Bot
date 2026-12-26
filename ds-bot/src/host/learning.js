@@ -757,7 +757,9 @@ export function install(rt) {
     return liveBot.private !== true && rt.isPrivate?.(botId) !== true
   }
   const isDeclinePrivacyRestricted = entry => (
-    entry?.private === true || !isProvenNonPrivateBotId(entry?.botId)
+    entry?.private === true
+    || isPrivateOrArchivedPrivate(entry?.botId)
+    || (entry?.private !== false && !isProvenNonPrivateBotId(entry?.botId))
   )
   const agentsQueueKey = (folder, botId, botIsPrivate) => (botIsPrivate ? `private:${botId}:${folder}` : folder)
   const agentsQueueFolder = (key, group) => {
@@ -867,7 +869,7 @@ export function install(rt) {
     const retireable = learned.filter(name => !updatable.includes(name) && !packInherited(name))
     const library = Object.values(skills).filter(item => !updatable.includes(item.name)).map(item => ({ name: item.name, description: item.description }))
     const declinedSkills = data().declined.filter(entry => entry.kind !== 'agents')
-    const text = skillRequest({
+    const skillRequestArgs = {
       bot,
       lines: records.map(item => item.text),
       learned: updatable.map(name => skills[name]),
@@ -884,14 +886,20 @@ export function install(rt) {
       memoryLines,
       language: writtenIn(ownerBodies(records), rt.uiLanguage?.()),
       limit: settings.learnedMax,
-    })
-    // Fail closed if any team-wide declined skill or queued AGENTS.md context included in
-    // the prompt came from a Private Bot (or cannot be proven to belong to a live
-    // non-private Bot) so Private Bot utterances/proposals never cross providers via
-    // auxiliaryModel.
-    const privacyRestricted = Boolean(extraPrivacyRestricted)
+    }
+    const text = skillRequest(skillRequestArgs)
+    const crossProviderText = instructions !== undefined || Boolean(bot.role)
+      ? skillRequest({ ...skillRequestArgs, bot: { ...bot, role: '' }, instructions: undefined })
+      : undefined
+    // Separate intrinsic source privacy (stamped onto the resulting proposal so
+    // private-origin proposals stay private even across toggles or declines) from
+    // prompt-level privacy (which also fails closed when team-wide declined entries
+    // include Private/unproven records so this shot never crosses providers without
+    // permanently tainting Public Bot proposals).
+    const sourcePrivate = Boolean(extraPrivacyRestricted)
       || isPrivateOrArchivedPrivate(bot.id)
       || records.some(item => item?.private === true || isPrivateOrArchivedPrivate(item?.botId))
+    const privacyRestricted = sourcePrivate
       || declinedSkills.some(isDeclinePrivacyRestricted)
     const isValidSkillReply = (raw) => {
       const parsed = parseJson(raw)
@@ -910,7 +918,13 @@ export function install(rt) {
       skillSystem(),
       text,
       { sessionId: rt.chatOf(bot.id), kind: 'memory', cacheKey: `mem-learn-skill:${bot.id}` },
-      { signal, validate: isValidSkillReply, privacyRestricted, taskLabel: 'learning review' },
+      {
+        signal,
+        validate: isValidSkillReply,
+        privacyRestricted,
+        taskLabel: 'learning review',
+        ...(crossProviderText !== undefined ? { crossProviderText } : {}),
+      },
     )
     const proposal = parseJson(reply)
     if (['description', 'content', 'why'].some(key => {
@@ -933,7 +947,7 @@ export function install(rt) {
       kind: 'skill',
       action: proposal.action,
       botId: bot.id,
-      ...(privacyRestricted ? { private: true } : {}),
+      ...(sourcePrivate ? { private: true } : {}),
       at: Date.now(),
       name,
       description: proposal.action === 'retire' ? (previous?.description ?? '') : proposal.description.trim(),
@@ -958,10 +972,15 @@ export function install(rt) {
     const language = records.length > 0 ? writtenIn(ownerBodies(records), rt.uiLanguage?.()) : rt.uiLanguage?.()
     const enforceTrim = trimOnly || (current !== undefined && current.length >= settings.agentsTrimThreshold)
     const declinedAgents = data().declined.filter(entry => entry.kind === 'agents' && entry.folder === folder)
-    const request = agentsRequest({ folder, current, lines: records.map(item => item.text), declined: declinedAgents, language, trimOnly: enforceTrim, trimThreshold: settings.agentsTrimThreshold, staleDays: settings.agentsHygieneStaleDays, hygiene, instructions })
-    const privacyRestricted = queuePrivacyRestricted === true
+    const agentsRequestArgs = { folder, current, lines: records.map(item => item.text), declined: declinedAgents, language, trimOnly: enforceTrim, trimThreshold: settings.agentsTrimThreshold, staleDays: settings.agentsHygieneStaleDays, hygiene, instructions }
+    const request = agentsRequest(agentsRequestArgs)
+    const crossProviderText = Array.isArray(instructions) && instructions.length > 0
+      ? agentsRequest({ ...agentsRequestArgs, instructions: [] })
+      : undefined
+    const sourcePrivate = queuePrivacyRestricted === true
       || isPrivateOrArchivedPrivate(bot.id)
       || records.some(item => item?.private === true || isPrivateOrArchivedPrivate(item?.botId))
+    const privacyRestricted = sourcePrivate
       || declinedAgents.some(isDeclinePrivacyRestricted)
     const isValidAgentsReply = (raw) => {
       const parsed = agentsAnswer(raw, current)
@@ -978,7 +997,13 @@ export function install(rt) {
       agentsSystem({ trimOnly: enforceTrim, hygiene: hygiene !== undefined }),
       request,
       { sessionId: rt.chatOf(bot.id), kind: 'memory', cacheKey: `mem-learn-agents:${bot.id}` },
-      { signal, validate: isValidAgentsReply, privacyRestricted, taskLabel: 'learning review' },
+      {
+        signal,
+        validate: isValidAgentsReply,
+        privacyRestricted,
+        taskLabel: 'learning review',
+        ...(crossProviderText !== undefined ? { crossProviderText } : {}),
+      },
     )
     const answer = agentsAnswer(reply, current)
     if (answer === undefined || answer === null || typeof answer !== 'object') throw new Error('the answer is not a JSON object')
@@ -997,7 +1022,7 @@ export function install(rt) {
       id: randomUUID(),
       kind: 'agents',
       botId: bot.id,
-      ...(privacyRestricted ? { private: true } : {}),
+      ...(sourcePrivate ? { private: true } : {}),
       at: Date.now(),
       folder,
       path: join(folder, 'AGENTS.md'),
@@ -1885,7 +1910,7 @@ export function install(rt) {
             folder: proposal.folder,
             edits: proposal.edits.map(({ op, text, old }) => ({ op, text, old })),
             botId: proposal.botId,
-            ...(declinedByPrivate ? { private: true } : {}),
+            private: declinedByPrivate,
             at: Date.now(),
           }
           : {
@@ -1893,7 +1918,7 @@ export function install(rt) {
             name: proposal.name,
             description: proposal.description,
             botId: proposal.botId,
-            ...(declinedByPrivate ? { private: true } : {}),
+            private: declinedByPrivate,
             at: Date.now(),
           }
         store.declined = [...store.declined, decline].slice(-settings.declinedMax)

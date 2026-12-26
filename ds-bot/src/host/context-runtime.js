@@ -966,7 +966,16 @@ export function install(rt) {
       const baseUsable = nextWindow - nextReserve >= MIN_LEARNED_WINDOW
         ? nextWindow - nextReserve
         : Math.floor(nextWindow / 2)
-      const defaultScoped = effectiveMaxTokens === undefined ? entry.defaultInputCeiling : undefined
+      const defaultScoped = effectiveMaxTokens === undefined
+        ? entry.defaultInputCeiling
+        : (entry.limitWindow === undefined
+            && entry.defaultInputCeiling !== undefined
+            && explicitRouteMaxTokens === undefined
+            && outputCap !== undefined
+            && declaredMaxTokens !== null
+            && effectiveMaxTokens < declaredMaxTokens
+            ? entry.defaultInputCeiling + (declaredMaxTokens - effectiveMaxTokens)
+            : undefined)
       const explicitKey = effectiveMaxTokens ?? fallbackExplicitMaxTokens
       const explicitScoped = explicitKey !== undefined ? entry.explicitInputCeilings?.get(explicitKey) : undefined
       const scopedCeiling = defaultScoped !== undefined && explicitScoped !== undefined

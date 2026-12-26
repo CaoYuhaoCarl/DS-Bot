@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { format } from 'node:util'
 import { createRuntime } from '../index.js'
+import { isValidTidyReply } from '../src/host/memory-tidy.js'
 import { estimateTokens } from '../src/host/text.js'
 import { fakeContext } from './fake-ctx.js'
 
@@ -1551,4 +1552,210 @@ test('resolveWindow with small knownWindow and undeclared defaultMaxTokens still
   assert.equal((await env16k.call('set-prefs', { auxiliaryModel: 'openai/gpt-mini' })).ok, true)
   // 16,384 - 16,384 = 0 (< MIN_USABLE_WINDOW 1,024) -> linesFor falls back to half-window (8,192), never 16,384!
   assert.equal(await env16k.rt.usableWindowFor(env16k.rt.botOf('b2'), { includeAuxiliary: true }), 8_192)
+})
+
+test('learning declined history does not permanently taint public proposals or break after deleting a public Bot', async (t) => {
+  // 1. Legacy declined entry (no botId, no private) keeps THIS reviewSkill on primary (fail-closed),
+  //    but must NOT falsely stamp private:true onto a Public Bot's proposal or its decline!
+  //    Once declinedMax rotates the legacy entry out, Public Bot resumes cross-provider auxiliaryModel.
+  const pubSkill1 = JSON.stringify({
+    action: 'create',
+    name: 'public-skill-one',
+    description: 'Public formatting convention 1.',
+    content: '1. Format cleanly.',
+    why: 'User asked.',
+  })
+  const pubSkill2 = JSON.stringify({
+    action: 'create',
+    name: 'public-skill-two',
+    description: 'Public formatting convention 2.',
+    content: '1. Keep tables aligned.',
+    why: 'User asked.',
+  })
+  const legacyB2History = [...DEFAULT_CHAT]
+  const envLegacy = start({
+    config: { learningTimes: { declinedMax: 2 } },
+    replies: [
+      pubSkill1,
+      pubSkill2,
+      JSON.stringify({ action: 'none', reason: 'cross-provider aux restored after legacy rotated out' }),
+    ],
+    history: { b2: legacyB2History },
+    learningSeed: {
+      declined: [{ action: 'create', name: 'legacy-unknown-origin', description: 'Pre-PR decline without botId.', at: 1 }],
+    },
+  })
+  t.after(() => envLegacy.stop())
+  await envLegacy.call('state')
+  assert.equal((await envLegacy.call('set-prefs', { auxiliaryModel: 'openai/gpt-mini' })).ok, true)
+
+  await finishTurn(envLegacy.ctx, 'b2')
+  assert.equal(await envLegacy.rt.learningRun(), 1)
+  assert.equal(routeOf(envLegacy.requests[0]), 'deepseek/v4', 'legacy unproven decline must keep this review on primary')
+  const prop1 = Object.values(envLegacy.learningState().proposals)[0]
+  assert.equal(prop1.private, undefined, 'Public Bot proposal must NOT inherit private:true from unrelated declined list')
+  assert.equal((await envLegacy.call('learning-answer', { id: prop1.id, approve: false })).ok, true)
+  assert.equal(envLegacy.learningState().declined.at(-1).private, false, 'Public Bot decline must record private:false')
+
+  // Rotate out the legacy entry (declinedMax = 2) with one more public decline.
+  legacyB2History.push(
+    { event: { seq: 20, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Always align markdown tables with two spaces.' }] } } },
+    { event: { seq: 21, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Done.' }] } } } },
+  )
+  await finishTurn(envLegacy.ctx, 'b2')
+  assert.equal(await envLegacy.rt.learningRun(), 1)
+  assert.equal(routeOf(envLegacy.requests[1]), 'deepseek/v4', 'still on primary while legacy entry remains in store.declined')
+  const prop2 = Object.values(envLegacy.learningState().proposals)[0]
+  assert.equal(prop2.private, undefined)
+  assert.equal((await envLegacy.call('learning-answer', { id: prop2.id, approve: false })).ok, true)
+  assert.equal(envLegacy.learningState().declined.length, 2)
+  assert.ok(envLegacy.learningState().declined.every(entry => entry.private === false))
+
+  // Now legacy entry is gone: Public Bot reviewSkill MUST route to cross-provider auxiliaryModel!
+  legacyB2History.push(
+    { event: { seq: 30, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Keep release checklists concise and bulleted.' }] } } },
+    { event: { seq: 31, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Done.' }] } } } },
+  )
+  await finishTurn(envLegacy.ctx, 'b2')
+  await envLegacy.rt.learningRun()
+  assert.equal(routeOf(envLegacy.requests[2]), 'openai/gpt-mini', 'cross-provider auxiliaryModel must recover once legacy entry rotates out')
+
+  // 2. Deleting a Public Bot with a private:false decline does NOT retroactively block cross-provider auxiliaryModel;
+  //    toggling a Public Bot to private:true DOES fail closed even if its earlier decline had private:false!
+  const lifecycleB2History = [...DEFAULT_CHAT]
+  const envLifecycle = start({
+    replies: [
+      pubSkill1,
+      JSON.stringify({ action: 'none', reason: 'still aux after deleting public b3' }),
+      pubSkill2,
+      JSON.stringify({ action: 'none', reason: 'stays primary after b2 toggled private' }),
+    ],
+    history: {
+      b3: [...DEFAULT_CHAT],
+      b2: lifecycleB2History,
+      m1: [...DEFAULT_CHAT],
+    },
+  })
+  t.after(() => envLifecycle.stop())
+  await envLifecycle.call('state')
+  assert.equal((await envLifecycle.call('set-prefs', { auxiliaryModel: 'openai/gpt-mini' })).ok, true)
+
+  await finishTurn(envLifecycle.ctx, 'b3')
+  assert.equal(await envLifecycle.rt.learningRun(), 1)
+  const b3Prop = Object.values(envLifecycle.learningState().proposals)[0]
+  assert.equal((await envLifecycle.call('learning-answer', { id: b3Prop.id, approve: false })).ok, true)
+  assert.equal(envLifecycle.learningState().declined[0].private, false)
+
+  // Delete public Bot b3 -> b2 should STILL route to cross-provider openai/gpt-mini!
+  assert.equal((await envLifecycle.call('delete-bot', { id: 'b3' })).ok, true)
+  await finishTurn(envLifecycle.ctx, 'b2')
+  await envLifecycle.rt.learningRun()
+  assert.equal(routeOf(envLifecycle.requests[1]), 'openai/gpt-mini', 'deleting a Public Bot must not retroactively taint its private:false decline')
+
+  // Public Bot b2 declines a proposal, then b2 is toggled to private:true -> m1 MUST stay on primary!
+  lifecycleB2History.push(
+    { event: { seq: 20, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Always verify checksums before publishing builds.' }] } } },
+    { event: { seq: 21, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Done.' }] } } } },
+  )
+  await finishTurn(envLifecycle.ctx, 'b2')
+  assert.equal(await envLifecycle.rt.learningRun(), 1)
+  const b2Prop = Object.values(envLifecycle.learningState().proposals)[0]
+  assert.equal((await envLifecycle.call('learning-answer', { id: b2Prop.id, approve: false })).ok, true)
+  const b2PrivateDir = realpathSync(makeProjectDir(t))
+  assert.equal((await envLifecycle.call('update-bot', { id: 'b2', private: true, workDir: b2PrivateDir })).ok, true)
+
+  await finishTurn(envLifecycle.ctx, 'm1')
+  await envLifecycle.rt.learningRun()
+  assert.equal(routeOf(envLifecycle.requests[3]), 'deepseek/v4', 'toggling a Bot to private:true must fail closed for its earlier declines too')
+})
+
+test('learning reviewSkill and reviewAgents omit Bot instructions on cross-provider auxiliaryModel and restore them on fallback', async (t) => {
+  const folder = realpathSync(makeProjectDir(t, '# Project\n- Run tests.\n'))
+  const seed = makeTeam()
+  seed.bots.b2.workDir = folder
+  seed.bots.b2.instructions = 'SECRET_PROVIDER_SCOPED_INSTRUCTION_MARKER'
+  const env = start({
+    seed,
+    replies: [
+      // reviewAgents on cross-provider openai/gpt-mini succeeds (must omit instructions)
+      JSON.stringify({ action: 'none', reason: 'agents ok on cross-provider aux' }),
+      // reviewSkill on cross-provider openai/gpt-mini fails -> fallback to b2 deepseek/v4 (must restore instructions!)
+      new Error('503 auxiliary temporarily unavailable'),
+      JSON.stringify({ action: 'none', reason: 'skill fallback on primary' }),
+    ],
+    history: { b2: [...DEFAULT_CHAT] },
+  })
+  t.after(() => env.stop())
+  await env.call('state')
+  assert.equal((await env.call('set-prefs', { auxiliaryModel: 'openai/gpt-mini' })).ok, true)
+
+  await finishTurn(env.ctx, 'b2')
+  await env.rt.learningRun()
+  assert.equal(env.requests.length, 3)
+
+  // 1. reviewAgents cross-provider request omits Bot instructions
+  assert.equal(routeOf(env.requests[0]), 'openai/gpt-mini')
+  assert.doesNotMatch(promptOf(env.requests[0]), /SECRET_PROVIDER_SCOPED_INSTRUCTION_MARKER/)
+
+  // 2. reviewSkill cross-provider attempt omits Bot instructions and role
+  assert.equal(routeOf(env.requests[1]), 'openai/gpt-mini')
+  assert.doesNotMatch(promptOf(env.requests[1]), /SECRET_PROVIDER_SCOPED_INSTRUCTION_MARKER/)
+  assert.doesNotMatch(promptOf(env.requests[1]), /The Bot: Writer, Writer\./)
+
+  // 3. reviewSkill fallback to Bot's own provider restores full prompt including instructions
+  assert.equal(routeOf(env.requests[2]), 'deepseek/v4')
+  assert.match(promptOf(env.requests[2]), /SECRET_PROVIDER_SCOPED_INSTRUCTION_MARKER/)
+})
+
+test('resolveWindow preserves conservative defaultInputCeiling delta when declaredMaxTokens exceeds maxOutputTokens and limitWindow is unknown', async (t) => {
+  const env = start({
+    modelInfo: (provider, model) => (
+      provider === 'openai' && model === 'gpt-mini'
+        ? { context: { contextWindow: 128_000 }, defaultMaxTokens: 32_768 }
+        : { context: { contextWindow: 128_000 }, defaultMaxTokens: 64_000 }
+    ),
+  })
+  t.after(() => env.stop())
+  await env.call('state')
+  assert.equal((await env.call('set-prefs', { auxiliaryModel: 'openai/gpt-mini' })).ok, true)
+
+  // Record an unparsed combined input+output overflow on default route (no numeric limitWindow, defaultMaxTokens=32,768).
+  // floor(10,000 * 0.9) = 9,000 -> defaultInputCeiling = 9,000.
+  env.rt.contextRuntime.learnWindowCeiling(
+    { provider: 'openai', model: 'gpt-mini' },
+    {
+      message: 'Input tokens plus max_tokens exceeds model context window.',
+      lastInputTokens: 10_000,
+    },
+  )
+
+  // With maxOutputTokens = 16,384 (< declaredMaxTokens 32,768), reducing output frees at most 32,768 - 16,384 = 16,384 tokens,
+  // so usable window must be bounded by 9,000 + 16,384 = 25,384 instead of jumping to 111,616!
+  const capped = await env.rt.usableWindowFor(env.rt.botOf('b2'), { includeAuxiliary: true })
+  assert.equal(capped, 25_384)
+})
+
+test('isValidTidyReply rejects nonexistent about topics and topic-to-topic moves while allowing move-then-about', () => {
+  const entries = [
+    { file: { file: 'MEMORY.md', topic: undefined } },
+    { file: { file: 'deploy.md', topic: 'deploy' } },
+  ]
+  const topics = ['deploy']
+
+  // Rejects `about` on nonexistent topic
+  assert.equal(isValidTidyReply(JSON.stringify({ changes: [{ op: 'about', topic: 'ghost', text: 'A note' }] }), entries, topics), false)
+  // Accepts `about` on existing topic
+  assert.equal(isValidTidyReply(JSON.stringify({ changes: [{ op: 'about', topic: 'deploy', text: 'Deploy notes' }] }), entries, topics), true)
+  // Rejects `move` on an entry already residing in a topic file
+  assert.equal(isValidTidyReply(JSON.stringify({ changes: [{ op: 'move', entry: 2, topic: 'ops' }] }), entries, topics), false)
+  // Accepts `move` from MEMORY.md followed by `about` for that newly created topic
+  assert.equal(
+    isValidTidyReply(JSON.stringify({
+      changes: [
+        { op: 'move', entry: 1, topic: 'ops' },
+        { op: 'about', topic: 'ops', text: 'Operations notes' },
+      ],
+    }), entries, topics),
+    true,
+  )
 })

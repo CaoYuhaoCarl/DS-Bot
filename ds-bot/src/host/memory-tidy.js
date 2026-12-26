@@ -162,17 +162,24 @@ const isValidTidyEntryIndex = (at, entryCount) => {
 }
 
 // Structural validator for auxiliary-model tidy replies: keeps empty `{"changes":[]}`
-// valid while rejecting unrecognized ops (e.g. `remove`), malformed required fields, or
-// out-of-range entry references that `applyTidy` would silently drop, so auxiliaryShot
-// transparently falls back to the primary model instead of completing a no-op pass.
-export function isValidTidyReply(raw, entryCount) {
+// valid while rejecting unrecognized ops (e.g. `remove`), malformed required fields,
+// out-of-range entry references, `about` targeting nonexistent topics, or `move` on
+// entries already inside a topic file that `applyTidy` would silently drop, so
+// auxiliaryShot transparently falls back to the primary model instead of completing a
+// no-op pass.
+export function isValidTidyReply(raw, entriesOrCount, existingTopics) {
   const changes = parseTidy(raw)
   if (changes === undefined) return false
+  const entries = Array.isArray(entriesOrCount) ? entriesOrCount : undefined
+  const entryCount = entries ? entries.length : entriesOrCount
+  const knownTopics = existingTopics !== undefined ? new Set(existingTopics) : undefined
   for (const change of changes) {
     if (change === null || typeof change !== 'object' || Array.isArray(change)) return false
     const op = change.op
     if (op === 'about') {
-      if (typeof change.topic !== 'string' || cleanTopic(change.topic) === undefined) return false
+      const topicName = typeof change.topic === 'string' ? cleanTopic(change.topic) : undefined
+      if (topicName === undefined) return false
+      if (knownTopics !== undefined && !knownTopics.has(topicName)) return false
       if (typeof change.text !== 'string' || cleanEntry(change.text).slice(0, NOTE_MAX) === '') return false
       continue
     }
@@ -189,7 +196,10 @@ export function isValidTidyReply(raw, entryCount) {
     }
     if (op === 'move') {
       if (!isValidTidyEntryIndex(change.entry, entryCount)) return false
-      if (typeof change.topic !== 'string' || cleanTopic(change.topic) === undefined) return false
+      if (entries !== undefined && entries[Number(change.entry) - 1]?.file?.topic !== undefined) return false
+      const topicName = typeof change.topic === 'string' ? cleanTopic(change.topic) : undefined
+      if (topicName === undefined) return false
+      knownTopics?.add(topicName)
       continue
     }
     return false
@@ -337,6 +347,9 @@ export function installTidy(rt, memory) {
       const existingTopics = files.slice(1)
         .filter(file => file.topic !== undefined && !isEmptyTopicLines(file.lines))
         .map(file => ({ name: file.topic, about: topicAbout(file) }))
+      const allTopicNames = files.slice(1)
+        .filter(file => file.topic !== undefined)
+        .map(file => file.topic)
       if (job.scope.kind === 'bot' || job.scope.kind === 'group') await rt.loadSecrets?.()
       if (job.scope.kind === 'group' && rt.groupVaultUnavailable?.()) return
       const vaultUnavailable = job.scope.kind === 'bot' && rt.groupVaultUnavailable?.() === true
@@ -432,12 +445,12 @@ export function installTidy(rt, memory) {
           },
         }
       }
-      const mainEntryCount = selected.length
+      const mainSelected = selected
       const runShot = useAuxiliary ? shot : botShot
       const shotOptions = {
         ...(roomId === undefined ? {} : { roomId }),
         ...(useAuxiliary ? {
-          validate: raw => isValidTidyReply(raw, mainEntryCount),
+          validate: raw => isValidTidyReply(raw, mainSelected, allTopicNames),
           taskLabel: 'memory tidy',
           onFallback: () => { crossProviderUsed = false },
           ...buildFallbackOptions({
@@ -492,7 +505,7 @@ export function installTidy(rt, memory) {
               const safeMax = maxChangesFor(selected.length + ended.length, false)
               const safeReq = tidyRequest({ ...baseTidyArgs, entries: selected, omitted })
               const maskedSafeReq = mask?.(safeReq) ?? safeReq
-              const safeEntryCount = selected.length
+              const safeSelected = selected
               reply = await safeShot(
                 job.keeper,
                 tidySystem({ who: job.who, max: safeMax, scopeKind: job.scope.kind, profileChanged: false }),
@@ -501,7 +514,7 @@ export function installTidy(rt, memory) {
                 safeShot === shot
                   ? {
                     ...(roomId === undefined ? {} : { roomId }),
-                    validate: raw => isValidTidyReply(raw, safeEntryCount),
+                    validate: raw => isValidTidyReply(raw, safeSelected, allTopicNames),
                     taskLabel: 'memory tidy',
                     ...buildFallbackOptions({
                       expandedSelection: safeExpandedSelection,
