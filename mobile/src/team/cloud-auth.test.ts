@@ -725,8 +725,10 @@ test('stalled fire-and-forget /v1/logout revocation unrefs its timeout and does 
         map.set(k, v);
       },
     };
+    let logoutCalled = false;
     const fetchFn = async (input) => {
       if (new URL(String(input)).pathname === '/v1/logout') {
+        logoutCalled = true;
         return await new Promise(() => {});
       }
       return new Response(JSON.stringify({
@@ -740,6 +742,7 @@ test('stalled fire-and-forget /v1/logout revocation unrefs its timeout and does 
     const state = new URL(startUrl).searchParams.get('client_state');
     const res = await client.completeCloudSignIn({ code: 'c-stalled-logout', state }, { isWeb: false });
     if (res.ok) process.exit(2);
+    if (!logoutCalled) process.exit(3);
   `
   const started = Date.now()
   execFileSync(process.execPath, ['--input-type=module', '-e', script], {
@@ -747,4 +750,41 @@ test('stalled fire-and-forget /v1/logout revocation unrefs its timeout and does 
     stdio: 'pipe',
   })
   assert.ok(Date.now() - started < 5_000, 'fire-and-forget /v1/logout timeout must be unreffed')
+})
+
+test('awaited auth request keeps its timeout referenced so Node waits for timeout instead of exiting early', () => {
+  const coreUrl = new URL('./cloud-auth-core.ts', import.meta.url).href
+  const script = `
+    import { createCloudAuthClient } from ${JSON.stringify(coreUrl)};
+    const map = new Map();
+    const store = {
+      getItemAsync: async (k) => map.get(k) ?? null,
+      deleteItemAsync: async (k) => { map.delete(k) },
+      setItemAsync: async (k, v) => { map.set(k, v) },
+    };
+    let tokenCalled = false;
+    let tokenSignal = null;
+    const fetchFn = async (input, init) => {
+      if (new URL(String(input)).pathname === '/v1/token') {
+        tokenCalled = true;
+        tokenSignal = init?.signal ?? null;
+        return await new Promise(() => {});
+      }
+      throw new Error('Unexpected fetch: ' + String(input));
+    };
+    const client = createCloudAuthClient({ store, fetchFn, tokenTimeoutMs: 60 });
+    const startUrl = await client.beginCloudSignIn({ provider: 'github', issuer: ${JSON.stringify(ISSUER)}, isWeb: false });
+    const state = new URL(startUrl).searchParams.get('client_state');
+    const res = await client.completeCloudSignIn({ code: 'c-timeout-ref', state }, { isWeb: false });
+    if (res.ok) process.exit(2);
+    if (!tokenCalled) process.exit(3);
+    if (!tokenSignal?.aborted) process.exit(4);
+    process.stdout.write('TIMED_OUT');
+  `
+  const stdout = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+    timeout: 5_000,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  assert.equal(stdout, 'TIMED_OUT')
 })
