@@ -1406,7 +1406,9 @@ export function createProbeRunner(rt, router, { leaseFence, onEvent, onPausedTra
       const full = changed.length >= ISSUES_PAGE
       const to = changed.at(-1)?.updated_at ?? rtState.issuesTo
       rtState.issuesPage = full && to === rtState.issuesTo ? (rtState.issuesPage ?? 1) + 1 : 1
-      rtState.issuesTo = to
+      // A second that is over and was read to its end is not read again.
+      const over = !full && changed.length > 0 && Date.parse(to) < nowMs - 60_000
+      rtState.issuesTo = over ? new Date(Date.parse(to) + 1000).toISOString().replace('.000Z', 'Z') : to
       rtState.issuesNextAt = full ? 0 : nowMs + ISSUES_AGAIN_MS
     }
     if (signals.has('issues')) {

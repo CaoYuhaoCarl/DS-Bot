@@ -1183,6 +1183,16 @@ test('what the user asked for stays theirs when the Bot has worked by itself in 
   host.open('b', host.userWrites('b')); host.say('b', 'Sure.'); host.end('b')
   host.open('b', check); host.say('b', 'The checks are green.'); host.end('b')
   assert.equal(pace.done.at(-1).text, 'The checks are green.')
+  // One of each that end into the same turn: it is its own, whichever came first.
+  for (const userFirst of [true, false]) {
+    host.open('b', host.userWrites('b')); const theirs = host.runs(); host.say('b', 'Building.', 'bash'); host.end('b')
+    pace.look.at = Date.now()
+    await host.look(); const own = host.runs(); host.say('b', 'Testing.', 'bash'); host.end('b')
+    const [first, then] = userFirst ? [theirs, own] : [own, theirs]
+    host.open('b', first); host.emit('b', 'user/message', { id: `both${userFirst}`, ...then })
+    host.say('b', `Both are done: ${userFirst}.`); host.end('b')
+    assert.equal(pace.done.at(-1).text, `Both are done: ${userFirst}.`)
+  }
   // A helper belongs to whoever sent it last.
   pace.look.at = Date.now()
   await host.look(); sends(); host.say('b', 'A helper looks.', 'bash'); host.end('b')

@@ -37,42 +37,49 @@ export function getsThrough(only, event) {
   return only.some(word => hasWord(text, word))
 }
 
-export function cleanAside(raw) {
-  const items = (Array.isArray(raw?.items) ? raw.items : [])
-    .filter(item => typeof item?.key === 'string' && typeof item.title === 'string')
-    .map(({ key, title }) => ({ key, title }))
-  const more = Number.isInteger(raw?.more) && raw.more > 0 ? raw.more : 0
-  return items.length === 0 && more === 0 ? undefined : { items, ...(more > 0 ? { more } : {}) }
-}
+// `items`: { n, id, key, title }, oldest first. `older`: the `n` of those pushed out. `n` only ever
+// grows, over all watches, and is not below the time of the event. So whatever a message told of is
+// what has no higher `n` than the highest it saw, no matter what came or went since.
+let last = 0
+const newest = aside => Math.max(aside?.items.at(-1)?.n ?? 0, aside?.older.at(-1) ?? 0)
+const orNothing = aside => (aside.items.length === 0 && aside.older.length === 0 ? undefined : aside)
+
+export const cleanAside = raw => orNothing({
+  items: (Array.isArray(raw?.items) ? raw.items : [])
+    .filter(item => Number.isSafeInteger(item?.n) && [item.id, item.key, item.title].every(part => typeof part === 'string'))
+    .map(({ n, id, key, title }) => ({ n, id, key, title })),
+  older: (Array.isArray(raw?.older) ? raw.older : []).filter(Number.isSafeInteger),
+})
 
 // What an event is about. One that only names where it comes from, as a folder does and a sender
 // that gives no thread, is about something else each time.
 const keyOf = ({ entityKey, source, id, title }) => String(entityKey && ![source?.id, `${source?.kind}:${source?.id}`].includes(entityKey) ? entityKey : id || title)
 
-// The latest word on each thing, oldest first.
+// The latest word on each thing.
 export function putAside(aside, event, kept = ASIDE_KEPT) {
-  const items = [...withoutEvent(aside, event)?.items ?? [], { key: keyOf(event), title: sanitizeFrameField(event.summary || event.title || event.eventType, TITLE_MAX) }]
-  const over = Math.max(0, items.length - kept)
-  return cleanAside({ items: items.slice(over), more: (aside?.more ?? 0) + over })
+  last = Math.max(last + 1, newest(aside) + 1, event.time ?? 0)
+  const key = keyOf(event)
+  const items = [...(aside?.items ?? []).filter(item => item.key !== key), { n: last, id: String(event.id), key, title: sanitizeFrameField(event.summary || event.title || event.eventType, TITLE_MAX) }]
+  const out = items.splice(0, Math.max(0, items.length - kept))
+  return { items, older: [...aside?.older ?? [], ...out.map(({ n }) => n)] }
 }
 
+// What is left once the event itself has come. Something newer about the same thing stays.
 export function withoutEvent(aside, event) {
-  const about = keyOf(event)
-  return aside?.items.some(({ key }) => key === about) ? cleanAside({ ...aside, items: aside.items.filter(({ key }) => key !== about) }) : aside
+  const key = keyOf(event)
+  const has = item => item.key === key && (item.id === String(event.id) || item.n <= (event.time ?? Infinity))
+  return aside?.items.some(has) ? orNothing({ ...aside, items: aside.items.filter(item => !has(item)) }) : aside
 }
 
-// What is left once `shown` was told. Something newer about the same thing stays. What was pushed
-// out meanwhile counts as older, and was told all the same.
-export function withoutItems(aside, shown) {
-  if (aside === undefined) return undefined
-  const pushedOut = aside.more > 0 ? shown.items.filter(({ key }) => !aside.items.some(item => item.key === key)).length : 0
-  const told = ({ key, title }) => shown.items.some(item => item.key === key && item.title === title)
-  return cleanAside({ items: aside.items.filter(item => !told(item)), more: (aside.more ?? 0) - (shown.more ?? 0) - pushedOut })
+// What is left once `shown` was told.
+export function sinceTold(aside, shown) {
+  const upTo = newest(shown)
+  return aside && orNothing({ items: aside.items.filter(({ n }) => n > upTo), older: aside.older.filter(n => n > upTo) })
 }
 
-export const asideCount = aside => (aside?.items.length ?? 0) + (aside?.more ?? 0)
+export const asideCount = aside => (aside?.items.length ?? 0) + (aside?.older.length ?? 0)
 
 export const asideLines = aside => [
   ...aside.items.map(({ title }) => `- ${title}`),
-  ...(aside.more > 0 ? [`- and ${aside.more} older`] : []),
+  ...(aside.older.length > 0 ? [`- and ${aside.older.length} older`] : []),
 ]

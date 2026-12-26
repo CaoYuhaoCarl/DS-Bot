@@ -302,7 +302,6 @@ export function install(rt) {
           privateBotId,
           expectedVersion,
           mode,
-          token,
         })
     return await router.executeDeliveryPlan(record, plan, {
       nowMs,
@@ -383,7 +382,6 @@ export function install(rt) {
             privateBotId,
             expectedVersion,
             mode: input.mode,
-            token,
           })
 
       const record = await eventLedger.recordEvent({

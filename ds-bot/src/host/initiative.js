@@ -261,7 +261,8 @@ export function install(rt) {
       const ended = source?.kind === 'tool-jobs' ? `job:${extractToolJobId(source, data.content)}`
         : source?.kind === 'subagent-settled' ? `helper:${source.senderSessionId}` : undefined
       if (ended === undefined) return
-      if (!openedFor.has(id)) openedFor.set(id, launched.get(ended))
+      // Several can end into one turn. One the Bot started by itself makes it such a turn.
+      openedFor.set(id, { ...openedFor.get(id), ...launched.get(ended) })
       if (source.progress !== true) launched.delete(ended)
     }
   })
