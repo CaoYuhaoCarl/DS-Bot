@@ -933,6 +933,7 @@ export function install(rt) {
       kind: 'skill',
       action: proposal.action,
       botId: bot.id,
+      ...(privacyRestricted ? { private: true } : {}),
       at: Date.now(),
       name,
       description: proposal.action === 'retire' ? (previous?.description ?? '') : proposal.description.trim(),
@@ -996,6 +997,7 @@ export function install(rt) {
       id: randomUUID(),
       kind: 'agents',
       botId: bot.id,
+      ...(privacyRestricted ? { private: true } : {}),
       at: Date.now(),
       folder,
       path: join(folder, 'AGENTS.md'),
@@ -1876,7 +1878,7 @@ export function install(rt) {
       }
       if (approve !== true) {
         settle('declined')
-        const declinedByPrivate = isPrivateOrArchivedPrivate(proposal.botId)
+        const declinedByPrivate = proposal.private === true || isPrivateOrArchivedPrivate(proposal.botId)
         const decline = proposal.kind === 'agents'
           ? {
             kind: 'agents',

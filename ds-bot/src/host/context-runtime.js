@@ -1026,7 +1026,7 @@ export function install(rt) {
     const reserve = outputCap !== undefined
       ? (Number.isInteger(uncappedReserve) && uncappedReserve > 0
           ? Math.min(uncappedReserve, outputCap)
-          : (knownWindow !== null && knownWindow - outputCap >= MIN_LEARNED_WINDOW ? outputCap : 0))
+          : (knownWindow !== null ? outputCap : 0))
       : uncappedReserve
     const validReserve = Number.isInteger(reserve) && reserve > 0 ? reserve : 0
     const baseResolved = validDeclared !== null

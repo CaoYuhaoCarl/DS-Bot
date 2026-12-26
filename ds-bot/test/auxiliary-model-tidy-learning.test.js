@@ -1400,3 +1400,155 @@ test('learning Phase 3 reviewSkill refuses cross-provider auxiliary when queuedA
   assert.match(promptOf(sameProviderEnv.requests[0]), /<<< queued-agents-work[\s\S]*PRIVATE_PRE_TOGGLE_SECRET_RULE/)
   assert.equal(routeOf(sameProviderEnv.requests[0]), 'deepseek/flash')
 })
+
+test('declined proposals preserve private:true origin across Private-to-public toggles and private-carry derivations', async (t) => {
+  // Case A: Private Bot proposes a skill -> toggled to non-private BEFORE user declines ->
+  // decline MUST keep `private: true` so another public Bot refuses cross-provider auxiliaryModel!
+  const privateSkillReply = JSON.stringify({
+    action: 'create',
+    name: 'pre-toggle-private-skill',
+    description: 'Derived while Bot was Private before toggling public.',
+    content: '1. Keep secret ledger offline.',
+    why: 'User asked for private handling.',
+  })
+  const envToggle = start({
+    replies: [
+      privateSkillReply,
+      JSON.stringify({ action: 'none', reason: 'public Bot stayed on primary after private-origin decline' }),
+    ],
+    history: {
+      [PRIV_EXPLICIT_ID]: [...DEFAULT_CHAT],
+      b2: [...DEFAULT_CHAT],
+    },
+  })
+  t.after(() => envToggle.stop())
+  await envToggle.call('state')
+  assert.equal((await envToggle.call('set-prefs', { auxiliaryModel: 'openai/gpt-mini' })).ok, true)
+
+  await finishTurn(envToggle.ctx, PRIV_EXPLICIT_ID)
+  assert.equal(await envToggle.rt.learningRun(), 1)
+  const toggleProp = Object.values(envToggle.learningState().proposals)[0]
+  assert.equal(toggleProp.private, true, 'proposal generated under privacyRestricted must persist private:true')
+
+  // Toggle Bot from private to non-private BEFORE declining the proposal.
+  assert.equal((await envToggle.call('update-bot', { id: PRIV_EXPLICIT_ID, private: false })).ok, true)
+  assert.equal((await envToggle.call('learning-answer', { id: toggleProp.id, approve: false })).ok, true)
+  assert.equal(envToggle.learningState().declined[0].private, true, 'declining a proposal created while Private must retain private:true even after Bot toggles public')
+
+  await finishTurn(envToggle.ctx, 'b2')
+  await envToggle.rt.learningRun()
+  assert.equal(envToggle.requests.length, 2)
+  assert.match(promptOf(envToggle.requests[1]), /pre-toggle-private-skill/)
+  assert.equal(
+    routeOf(envToggle.requests[1]),
+    'deepseek/v4',
+    'public Bot reviewSkill with declined pre-toggle Private proposal must refuse cross-provider auxiliaryModel',
+  )
+
+  // Case B: Non-private Bot derives a skill proposal while carrying `private: true` queuedAgentsLines ->
+  // user declines -> decline MUST keep `private: true` so later public Bot reviews refuse cross-provider auxiliaryModel!
+  const folder = realpathSync(makeProjectDir(t, '# Project Rules\n- Always run tests.\n'))
+  const seed = makeTeam()
+  seed.bots.b2.workDir = folder
+  seed.bots.b3.workDir = folder
+  const carryTurn = [
+    { event: { seq: 10, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Summarize weekly metrics in a three-column markdown table.' }] } } },
+    { event: { seq: 11, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Done.' }] } } } },
+  ]
+  const derivedProposalReply = JSON.stringify({
+    action: 'create',
+    name: 'private-carry-derived-skill',
+    description: 'Derived while non-private Bot saw private:true carried context.',
+    content: '1. Format metrics carefully.',
+    why: 'User asked.',
+  })
+  const envCarry = start({
+    seed,
+    replies: [
+      derivedProposalReply,
+      JSON.stringify({ action: 'none', reason: 'b3 stayed on primary because declined proposal had private:true' }),
+    ],
+    history: {
+      b2: [...carryTurn],
+      m1: [...DEFAULT_CHAT],
+    },
+    learningSeed: {
+      pending: { b2: ['b2'] },
+      proposals: {
+        'p-open-agents': {
+          id: 'p-open-agents',
+          kind: 'agents',
+          botId: 'b3',
+          folder,
+          edits: [{ op: 'add', text: 'Keep builds green.' }],
+          createdAt: 1,
+        },
+      },
+      signalCarry: {
+        b2: {
+          count: 1,
+          at: Date.now(),
+          records: [
+            {
+              text: 'User: PRIVATE_CARRY_ORIGIN: never share raw ledger.',
+              owner: true,
+              private: true,
+              time: 1,
+              seq: 1,
+              sessionId: 'b2',
+            },
+          ],
+        },
+      },
+    },
+  })
+  t.after(() => envCarry.stop())
+  await envCarry.call('state')
+  assert.equal((await envCarry.call('set-prefs', { auxiliaryModel: 'openai/gpt-mini' })).ok, true)
+
+  await envCarry.rt.learningRun()
+  const carryProp = Object.values(envCarry.learningState().proposals).find(p => p.kind === 'skill')
+  assert.ok(carryProp)
+  assert.equal(carryProp.botId, 'b2')
+  assert.equal(carryProp.private, true)
+  assert.equal((await envCarry.call('learning-answer', { id: carryProp.id, approve: false })).ok, true)
+  assert.equal(envCarry.learningState().declined[0].private, true)
+
+  await finishTurn(envCarry.ctx, 'm1')
+  await envCarry.rt.learningRun()
+  const m1SkillReq = envCarry.requests.find(req => /private-carry-derived-skill/.test(promptOf(req)))
+  assert.ok(m1SkillReq, 'm1 skill review prompt must include declined private-carry-derived-skill')
+  assert.equal(
+    routeOf(m1SkillReq),
+    'deepseek/v4',
+    'public Bot m1 must refuse cross-provider auxiliaryModel when declined skill originated from private:true carry',
+  )
+})
+
+test('resolveWindow with small knownWindow and undeclared defaultMaxTokens still reserves outputCap instead of 0', async (t) => {
+  const env18k = start({
+    modelInfo: (provider, model) => (
+      provider === 'openai' && model === 'gpt-mini'
+        ? { context: { contextWindow: 18_000 } }
+        : { context: { contextWindow: 128_000 }, defaultMaxTokens: 64_000 }
+    ),
+  })
+  t.after(() => env18k.stop())
+  await env18k.call('state')
+  assert.equal((await env18k.call('set-prefs', { auxiliaryModel: 'openai/gpt-mini' })).ok, true)
+  // 18,000 - 16,384 = 1,616 (>= MIN_USABLE_WINDOW 1,024) instead of over-reporting 18,000!
+  assert.equal(await env18k.rt.usableWindowFor(env18k.rt.botOf('b2'), { includeAuxiliary: true }), 1_616)
+
+  const env16k = start({
+    modelInfo: (provider, model) => (
+      provider === 'openai' && model === 'gpt-mini'
+        ? { context: { contextWindow: 16_384 } }
+        : { context: { contextWindow: 128_000 }, defaultMaxTokens: 64_000 }
+    ),
+  })
+  t.after(() => env16k.stop())
+  await env16k.call('state')
+  assert.equal((await env16k.call('set-prefs', { auxiliaryModel: 'openai/gpt-mini' })).ok, true)
+  // 16,384 - 16,384 = 0 (< MIN_USABLE_WINDOW 1,024) -> linesFor falls back to half-window (8,192), never 16,384!
+  assert.equal(await env16k.rt.usableWindowFor(env16k.rt.botOf('b2'), { includeAuxiliary: true }), 8_192)
+})
