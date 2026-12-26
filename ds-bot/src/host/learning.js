@@ -894,8 +894,8 @@ export function install(rt) {
     // Separate intrinsic source privacy (stamped onto the resulting proposal so
     // private-origin proposals stay private even across toggles or declines) from
     // prompt-level privacy (which also fails closed when team-wide declined entries
-    // include Private/unproven records so this shot never crosses providers without
-    // permanently tainting Public Bot proposals).
+    // include Private/unproven records so this shot never crosses providers via
+    // auxiliaryModel without permanently tainting Public Bot proposals).
     const sourcePrivate = Boolean(extraPrivacyRestricted)
       || isPrivateOrArchivedPrivate(bot.id)
       || records.some(item => item?.private === true || isPrivateOrArchivedPrivate(item?.botId))

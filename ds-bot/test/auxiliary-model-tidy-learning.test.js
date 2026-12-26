@@ -1833,6 +1833,34 @@ test('Phase 3 reviewSkill excludes private:true pending AGENTS.md proposals from
   assert.doesNotMatch(promptOf(env.requests[0]), /PRIVATE_ORIGIN_AGENT_EDIT_DO_NOT_LEAK/)
 })
 
+test('memory-tidy shrinks fallback selection back to default keeperBudget when keeper window is undeclared and auxiliary window is larger', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-aux-tidy-shrink-'))
+  // 60 entries × ~490 chars ≈ 29.4 KiB: exceeds TIDY_CHARS_DEFAULT (24,000) for undeclared keeper,
+  // while fitting inside a 200k-context auxiliaryModel (auxBudget = TIDY_CHARS_MAX = 32,000).
+  seedMemoryFile(join(home, 'memory', 'bots', 'b2'), 'MEMORY.md', makeMemoryLines('sk', 60, 450))
+  const env = start({
+    home,
+    modelInfo: (provider, model) => (
+      provider === 'openai' && model === 'gpt-mini'
+        ? { context: { contextWindow: 200_000 }, defaultMaxTokens: 16_384 }
+        : {}
+    ),
+    replies: [
+      new Error('503 large auxiliary unavailable'),
+      JSON.stringify({ changes: [] }),
+    ],
+  })
+  t.after(() => env.stop())
+  await env.call('state')
+  assert.equal((await env.call('set-prefs', { auxiliaryModel: 'openai/gpt-mini' })).ok, true)
+
+  await env.rt.tidyMemoryNow('bot:b2')
+  assert.deepEqual(env.requests.map(routeOf), ['openai/gpt-mini', 'deepseek/v4'])
+  // Auxiliary received all 60 entries (auxBudget 32,000), while undeclared keeper fallback shrank to TIDY_CHARS_DEFAULT (24,000)!
+  assert.doesNotMatch(promptOf(env.requests[0]), /other entries are not included in this pass/)
+  assert.match(promptOf(env.requests[1]), /other entries are not included in this pass/, 'fallback to undeclared-window keeper must shrink back to TIDY_CHARS_DEFAULT')
+})
+
 test('isValidTidyReply rejects nonexistent about topics and topic-to-topic moves while allowing move-then-about', () => {
   const entries = [
     { file: { file: 'MEMORY.md', topic: undefined } },
