@@ -109297,7 +109297,8 @@ function usageQuery(rangeId, span, focusId) {
 function UsagePage({ roster, actions, focusId, active = true }) {
   const [loaded, setLoaded] = (0, import_react110.useState)(null);
   const view = loaded?.view ?? null;
-  const [error, setError] = (0, import_react110.useState)("");
+  const [failed, setFailed] = (0, import_react110.useState)({ key: "", message: "" });
+  const [loading, setLoading] = (0, import_react110.useState)(false);
   const [rangeId, setRangeId] = (0, import_react110.useState)("7d");
   const [span, setSpan] = (0, import_react110.useState)(null);
   const [picking, setPicking] = (0, import_react110.useState)(false);
@@ -109313,6 +109314,12 @@ function UsagePage({ roster, actions, focusId, active = true }) {
   actionsRef.current = actions;
   const tabs = (0, import_react110.useRef)(null);
   const normalizedFocusId = typeof focusId === "string" && focusId !== "" ? focusId : null;
+  const queryKey = `${rangeId}
+${span?.from ?? ""}
+${span?.to ?? ""}
+${normalizedFocusId ?? ""}`;
+  const queryFailed = failed.key === queryKey && failed.message !== "";
+  const error = failed.key === null || failed.key === queryKey ? failed.message : "";
   const readOnly = Boolean(roster?.readOnly);
   const canEditColors = !readOnly && typeof actions?.setPrefs === "function";
   const showColorEditor = editingColors && canEditColors;
@@ -109348,7 +109355,7 @@ function UsagePage({ roster, actions, focusId, active = true }) {
       for (const [k, v] of job.patch) next.patch.set(k, v);
       colorConfirmed.current = next;
     }, (failure) => {
-      if (!unmounted.current) setError(failure?.message ?? String(failure));
+      if (!unmounted.current) setFailed({ key: null, message: failure?.message ?? String(failure) });
     }).finally(() => {
       colorInFlight.current = null;
       if (!unmounted.current) setColorRev((n) => n + 1);
@@ -109405,7 +109412,10 @@ function UsagePage({ roster, actions, focusId, active = true }) {
     flushModelColors();
   };
   (0, import_react110.useEffect)(() => {
-    if (!active) return void 0;
+    if (!active) {
+      setLoading(false);
+      return void 0;
+    }
     let stopped = false;
     let timer3;
     const isHidden = () => typeof document !== "undefined" && document.visibilityState === "hidden";
@@ -109418,15 +109428,18 @@ function UsagePage({ roster, actions, focusId, active = true }) {
     const querySpan = span ? { from: span.from, to: span.to } : null;
     const queryFocusId = normalizedFocusId;
     const load = async () => {
+      setLoading(true);
       try {
         const value = await actionsRef.current.usage(usageQuery(queryRangeId, querySpan, queryFocusId));
         if (stopped) return;
         (0, import_react110.startTransition)(() => setLoaded({ view: value, rangeId: queryRangeId, span: querySpan, focusId: queryFocusId }));
-        setError("");
+        setFailed({ key: "", message: "" });
+        setLoading(false);
         schedule(value.scanning ? 3e3 : 2e4);
       } catch (failure) {
         if (stopped) return;
-        setError(failure?.message ?? String(failure));
+        setFailed({ key: queryKey, message: failure?.message ?? String(failure) });
+        setLoading(false);
         schedule(1e4);
       }
     };
@@ -109678,7 +109691,7 @@ function UsagePage({ roster, actions, focusId, active = true }) {
   }
   return (0, import_react110.createElement)(
     "div",
-    { ref: root, className: "bt-us", key: loadedFocusId ?? "all", "aria-busy": rangePending || void 0 },
+    { ref: root, className: "bt-us", key: loadedFocusId ?? "all", "aria-busy": active && rangePending && (loading || !queryFailed) || void 0 },
     (0, import_react110.createElement)(
       "div",
       { className: "bt-us-top", "data-tour": "usage-tabs" },

@@ -276,17 +276,21 @@ function memoryLedger() {
       }
       return [...groups.values()]
     },
-    minSlot() {
+    minSlot(filter) {
       let min = null
       for (const row of calls.values()) {
+        if (filter?.sessions !== undefined && !filter.sessions.has(row.session)) continue
+        if (filter?.excludeSessions !== undefined && filter.excludeSessions.has(row.session)) continue
         const slot = Math.floor(row.time / SLOT_MS)
         if (min === null || slot < min) min = slot
       }
       return min
     },
-    modelTotals() {
+    modelTotals(filter) {
       const totals = new Map()
       for (const row of calls.values()) {
+        if (filter?.sessions !== undefined && !filter.sessions.has(row.session)) continue
+        if (filter?.excludeSessions !== undefined && filter.excludeSessions.has(row.session)) continue
         const key = `${row.provider}\n${row.model}`
         const total = row.input + row.cacheRead + row.cacheWrite + row.output
         const prev = totals.get(key)
@@ -400,7 +404,7 @@ export function sqliteLedger(DatabaseSync, path) {
             DROP TRIGGER IF EXISTS calls_replace;
             DROP TABLE IF EXISTS call_slots;
             CREATE TABLE call_slots (session TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, kind TEXT NOT NULL, slot INTEGER NOT NULL, input INTEGER NOT NULL, cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL, output INTEGER NOT NULL, calls INTEGER NOT NULL, PRIMARY KEY (session, provider, model, kind, slot)) WITHOUT ROWID;
-            CREATE INDEX call_slots_slot ON call_slots (slot);
+            CREATE INDEX IF NOT EXISTS call_slots_slot ON call_slots (slot);
             INSERT INTO call_slots SELECT session, provider, model, kind, time / ${SLOT_MS}, SUM(input), SUM(cache_read), SUM(cache_write), SUM(output), SUM(calls) FROM calls GROUP BY session, provider, model, kind, time / ${SLOT_MS};
             CREATE TRIGGER calls_insert AFTER INSERT ON calls BEGIN ${add} END;
             CREATE TRIGGER calls_delete AFTER DELETE ON calls BEGIN ${remove('old')} END;
@@ -431,13 +435,17 @@ export function sqliteLedger(DatabaseSync, path) {
     const groupedUntil = db.prepare('SELECT session, provider, model, kind, slot, input, cache_read AS cacheRead, cache_write AS cacheWrite, output, calls FROM call_slots WHERE slot < ? ORDER BY session, provider, model, kind, slot')
     const groupedRange = db.prepare('SELECT session, provider, model, kind, slot, input, cache_read AS cacheRead, cache_write AS cacheWrite, output, calls FROM call_slots WHERE slot >= ? AND slot < ? ORDER BY session, provider, model, kind, slot')
     const minSlotStmt = db.prepare('SELECT MIN(slot) AS minSlot FROM call_slots')
+    const minSlotBySession = db.prepare('SELECT session, MIN(slot) AS minSlot FROM call_slots GROUP BY session')
     const modelTotalsStmt = db.prepare('SELECT provider, model, SUM(input + cache_read + cache_write + output) AS total FROM call_slots GROUP BY provider, model')
+    const modelTotalsBySession = db.prepare('SELECT session, provider, model, SUM(input + cache_read + cache_write + output) AS total FROM call_slots GROUP BY session, provider, model')
     const slotTotalsAll = db.prepare('SELECT slot, SUM(input + cache_read + cache_write + output) AS total FROM call_slots WHERE slot >= ? GROUP BY slot')
     const slotTotalsByModel = db.prepare('SELECT slot, SUM(input + cache_read + cache_write + output) AS total FROM call_slots WHERE provider = ? AND model = ? AND slot >= ? GROUP BY slot')
     const slotTotalsBySession = db.prepare('SELECT session, slot, SUM(input + cache_read + cache_write + output) AS total FROM call_slots WHERE slot >= ? GROUP BY session, slot')
+    const slotTotalsBySessionModel = db.prepare('SELECT session, slot, SUM(input + cache_read + cache_write + output) AS total FROM call_slots WHERE provider = ? AND model = ? AND slot >= ? GROUP BY session, slot')
     const activeSlotsBeforeAll = db.prepare('SELECT DISTINCT slot FROM call_slots WHERE slot < ? AND (input + cache_read + cache_write + output) > 0')
     const activeSlotsBeforeModel = db.prepare('SELECT DISTINCT slot FROM call_slots WHERE provider = ? AND model = ? AND slot < ? AND (input + cache_read + cache_write + output) > 0')
     const activeSlotsBeforeSession = db.prepare('SELECT session, slot FROM call_slots WHERE slot < ? AND (input + cache_read + cache_write + output) > 0')
+    const activeSlotsBeforeSessionModel = db.prepare('SELECT session, slot FROM call_slots WHERE provider = ? AND model = ? AND slot < ? AND (input + cache_read + cache_write + output) > 0')
     const groupedInSlots = db.prepare('SELECT session, provider, SUM(input) AS input, SUM(cache_read) AS cacheRead, SUM(cache_write) AS cacheWrite, SUM(output) AS output, SUM(calls) AS calls FROM call_slots WHERE slot >= ? AND slot < ? GROUP BY session, provider')
     const insert = (row, live) => put.run(row.key, row.session, row.time, row.provider, row.model, row.kind, live ? 1 : 0, row.input, row.cacheRead, row.cacheWrite, row.output, callCount(row.calls))
     const decodeMark = row => ({ through: row.through, fold: JSON.parse(row.fold), sealed: row.sealed === 1, listed: row.listed ?? null, revision: row.revision ?? null })
@@ -536,22 +544,85 @@ export function sqliteLedger(DatabaseSync, path) {
         }
         return out
       },
-      minSlot() {
+      minSlot(filter) {
+        if (filter?.sessions !== undefined) {
+          if (filter.sessions.size === 0) return null
+          if (filter.sessions.size <= SQL_SESSION_IN_LIMIT) {
+            const list = [...filter.sessions]
+            const placeholders = list.map(() => '?').join(',')
+            const row = db.prepare(`SELECT MIN(slot) AS minSlot FROM call_slots WHERE session IN (${placeholders})`).get(...list)
+            return row?.minSlot === null || row?.minSlot === undefined ? null : Number(row.minSlot)
+          }
+          let min = null
+          for (const row of minSlotBySession.all()) {
+            if (!filter.sessions.has(row.session) || row.minSlot === null || row.minSlot === undefined) continue
+            const slot = Number(row.minSlot)
+            if (min === null || slot < min) min = slot
+          }
+          return min
+        }
+        if (filter?.excludeSessions !== undefined) {
+          let min = null
+          for (const row of minSlotBySession.all()) {
+            if (filter.excludeSessions.has(row.session) || row.minSlot === null || row.minSlot === undefined) continue
+            const slot = Number(row.minSlot)
+            if (min === null || slot < min) min = slot
+          }
+          return min
+        }
         const row = minSlotStmt.get()
         return row?.minSlot === null || row?.minSlot === undefined ? null : Number(row.minSlot)
       },
-      modelTotals: () => modelTotalsStmt.all().map(row => ({ provider: row.provider, model: row.model, total: Number(row.total) || 0 })),
-      slotTotals(startSlot, filter) {
+      modelTotals(filter) {
         if (filter?.sessions !== undefined) {
           if (filter.sessions.size === 0) return []
           if (filter.sessions.size <= SQL_SESSION_IN_LIMIT) {
             const list = [...filter.sessions]
             const placeholders = list.map(() => '?').join(',')
-            const stmt = db.prepare(`SELECT slot, SUM(input + cache_read + cache_write + output) AS total FROM call_slots WHERE session IN (${placeholders}) AND slot >= ? GROUP BY slot`)
-            return stmt.all(...list, startSlot).map(row => ({ slot: Number(row.slot), total: Number(row.total) || 0 }))
+            const stmt = db.prepare(`SELECT provider, model, SUM(input + cache_read + cache_write + output) AS total FROM call_slots WHERE session IN (${placeholders}) GROUP BY provider, model`)
+            return stmt.all(...list).map(row => ({ provider: row.provider, model: row.model, total: Number(row.total) || 0 }))
+          }
+          const totals = new Map()
+          for (const row of modelTotalsBySession.all()) {
+            if (!filter.sessions.has(row.session)) continue
+            const key = `${row.provider}\n${row.model}`
+            const prev = totals.get(key)
+            const total = Number(row.total) || 0
+            if (prev === undefined) totals.set(key, { provider: row.provider, model: row.model, total })
+            else prev.total += total
+          }
+          return [...totals.values()]
+        }
+        if (filter?.excludeSessions !== undefined) {
+          const totals = new Map()
+          for (const row of modelTotalsBySession.all()) {
+            if (filter.excludeSessions.has(row.session)) continue
+            const key = `${row.provider}\n${row.model}`
+            const prev = totals.get(key)
+            const total = Number(row.total) || 0
+            if (prev === undefined) totals.set(key, { provider: row.provider, model: row.model, total })
+            else prev.total += total
+          }
+          return [...totals.values()]
+        }
+        return modelTotalsStmt.all().map(row => ({ provider: row.provider, model: row.model, total: Number(row.total) || 0 }))
+      },
+      slotTotals(startSlot, filter) {
+        const hasModel = filter?.provider !== undefined
+        if (filter?.sessions !== undefined) {
+          if (filter.sessions.size === 0) return []
+          if (filter.sessions.size <= SQL_SESSION_IN_LIMIT) {
+            const list = [...filter.sessions]
+            const placeholders = list.map(() => '?').join(',')
+            const clauses = [`session IN (${placeholders})`, 'slot >= ?']
+            const params = [...list, startSlot]
+            if (hasModel) { clauses.push('provider = ?', 'model = ?'); params.push(filter.provider, filter.model) }
+            const stmt = db.prepare(`SELECT slot, SUM(input + cache_read + cache_write + output) AS total FROM call_slots WHERE ${clauses.join(' AND ')} GROUP BY slot`)
+            return stmt.all(...params).map(row => ({ slot: Number(row.slot), total: Number(row.total) || 0 }))
           }
           const bySlot = new Map()
-          for (const row of slotTotalsBySession.all(startSlot)) {
+          const rows = hasModel ? slotTotalsBySessionModel.all(filter.provider, filter.model, startSlot) : slotTotalsBySession.all(startSlot)
+          for (const row of rows) {
             if (!filter.sessions.has(row.session)) continue
             const slot = Number(row.slot)
             bySlot.set(slot, (bySlot.get(slot) ?? 0) + (Number(row.total) || 0))
@@ -560,41 +631,48 @@ export function sqliteLedger(DatabaseSync, path) {
         }
         if (filter?.excludeSessions !== undefined) {
           const bySlot = new Map()
-          for (const row of slotTotalsBySession.all(startSlot)) {
+          const rows = hasModel ? slotTotalsBySessionModel.all(filter.provider, filter.model, startSlot) : slotTotalsBySession.all(startSlot)
+          for (const row of rows) {
             if (filter.excludeSessions.has(row.session)) continue
             const slot = Number(row.slot)
             bySlot.set(slot, (bySlot.get(slot) ?? 0) + (Number(row.total) || 0))
           }
           return [...bySlot.entries()].map(([slot, total]) => ({ slot, total }))
         }
-        if (filter?.provider !== undefined) {
+        if (hasModel) {
           return slotTotalsByModel.all(filter.provider, filter.model, startSlot).map(row => ({ slot: Number(row.slot), total: Number(row.total) || 0 }))
         }
         return slotTotalsAll.all(startSlot).map(row => ({ slot: Number(row.slot), total: Number(row.total) || 0 }))
       },
       activeSlotsBefore(endSlot, filter) {
+        const hasModel = filter?.provider !== undefined
         if (filter?.sessions !== undefined) {
           if (filter.sessions.size === 0) return []
           if (filter.sessions.size <= SQL_SESSION_IN_LIMIT) {
             const list = [...filter.sessions]
             const placeholders = list.map(() => '?').join(',')
-            const stmt = db.prepare(`SELECT DISTINCT slot FROM call_slots WHERE session IN (${placeholders}) AND slot < ? AND (input + cache_read + cache_write + output) > 0`)
-            return stmt.all(...list, endSlot).map(row => Number(row.slot))
+            const clauses = [`session IN (${placeholders})`, 'slot < ?', '(input + cache_read + cache_write + output) > 0']
+            const params = [...list, endSlot]
+            if (hasModel) { clauses.push('provider = ?', 'model = ?'); params.push(filter.provider, filter.model) }
+            const stmt = db.prepare(`SELECT DISTINCT slot FROM call_slots WHERE ${clauses.join(' AND ')}`)
+            return stmt.all(...params).map(row => Number(row.slot))
           }
           const slots = new Set()
-          for (const row of activeSlotsBeforeSession.all(endSlot)) {
+          const rows = hasModel ? activeSlotsBeforeSessionModel.all(filter.provider, filter.model, endSlot) : activeSlotsBeforeSession.all(endSlot)
+          for (const row of rows) {
             if (filter.sessions.has(row.session)) slots.add(Number(row.slot))
           }
           return [...slots]
         }
         if (filter?.excludeSessions !== undefined) {
           const slots = new Set()
-          for (const row of activeSlotsBeforeSession.all(endSlot)) {
+          const rows = hasModel ? activeSlotsBeforeSessionModel.all(filter.provider, filter.model, endSlot) : activeSlotsBeforeSession.all(endSlot)
+          for (const row of rows) {
             if (!filter.excludeSessions.has(row.session)) slots.add(Number(row.slot))
           }
           return [...slots]
         }
-        if (filter?.provider !== undefined) {
+        if (hasModel) {
           return activeSlotsBeforeModel.all(filter.provider, filter.model, endSlot).map(row => Number(row.slot))
         }
         return activeSlotsBeforeAll.all(endSlot).map(row => Number(row.slot))
@@ -1482,29 +1560,31 @@ export function install(rt) {
       scanning: scanning !== undefined,
     }
     if (includeMeta === true) {
-      const min = book.minSlot()
-      view.firstHour = min === null ? null : hourOf(min * SLOT_MS)
-      const modelTotals = Object.create(null)
-      for (const entry of book.modelTotals()) {
-        modelTotals[`${entry.provider}/${entry.model}`] = entry.total
-      }
-      view.modelTotals = modelTotals
       const baseMetaFilter = ownerFilter !== undefined
         ? (ownerFilter.sessions !== undefined ? { sessions: ownerFilter.sessions } : { excludeSessions: ownerFilter.excludeSessions })
         : undefined
+      const min = book.minSlot(baseMetaFilter)
+      view.firstHour = min === null ? null : hourOf(min * SLOT_MS)
+      const modelTotals = Object.create(null)
+      for (const entry of book.modelTotals(baseMetaFilter)) {
+        modelTotals[`${entry.provider}/${entry.model}`] = entry.total
+      }
+      view.modelTotals = modelTotals
       const metaFocus = typeof focusKey === 'string' && focusKey !== '' ? focusKey : null
       let focusOwner
       let focusModel
       let metaFilter = baseMetaFilter
       if (metaFocus !== null && metaFocus.startsWith('owner:')) {
         const key = metaFocus.slice('owner:'.length)
-        focusOwner = { key, ...resolveOwnerFilter(key) }
-        metaFilter = focusOwner.sessions !== undefined ? { sessions: focusOwner.sessions } : { excludeSessions: focusOwner.excludeSessions }
+        if (!hasOwner || key === ownerKey) {
+          focusOwner = { key, ...(hasOwner ? ownerFilter : resolveOwnerFilter(key)) }
+          metaFilter = focusOwner.sessions !== undefined ? { sessions: focusOwner.sessions } : { excludeSessions: focusOwner.excludeSessions }
+        }
       } else if (metaFocus !== null && metaFocus.startsWith('model:')) {
         const key = metaFocus.slice('model:'.length)
         const slash = key.indexOf('/')
         focusModel = { key, provider: slash >= 0 ? key.slice(0, slash) : '', model: slash >= 0 ? key.slice(slash + 1) : key }
-        metaFilter = { provider: focusModel.provider, model: focusModel.model }
+        metaFilter = { ...baseMetaFilter, provider: focusModel.provider, model: focusModel.model }
       }
       const todayMs = Date.UTC(Number(now.slice(0, 4)), Number(now.slice(5, 7)) - 1, Number(now.slice(8, 10)))
       const mondayMs = todayMs - ((new Date(todayMs).getUTCDay() + 6) % 7) * 86_400_000

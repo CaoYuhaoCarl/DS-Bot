@@ -609,7 +609,8 @@ function usageQuery(rangeId, span, focusId) {
 export function UsagePage({ roster, actions, focusId, active = true }) {
   const [loaded, setLoaded] = useState(null)
   const view = loaded?.view ?? null
-  const [error, setError] = useState('')
+  const [failed, setFailed] = useState({ key: '', message: '' })
+  const [loading, setLoading] = useState(false)
   const [rangeId, setRangeId] = useState('7d')
   const [span, setSpan] = useState(null)
   const [picking, setPicking] = useState(false)
@@ -625,6 +626,9 @@ export function UsagePage({ roster, actions, focusId, active = true }) {
   actionsRef.current = actions
   const tabs = useRef(null)
   const normalizedFocusId = typeof focusId === 'string' && focusId !== '' ? focusId : null
+  const queryKey = `${rangeId}\n${span?.from ?? ''}\n${span?.to ?? ''}\n${normalizedFocusId ?? ''}`
+  const queryFailed = failed.key === queryKey && failed.message !== ''
+  const error = (failed.key === null || failed.key === queryKey) ? failed.message : ''
   const readOnly = Boolean(roster?.readOnly)
   const canEditColors = !readOnly && typeof actions?.setPrefs === 'function'
   const showColorEditor = editingColors && canEditColors
@@ -660,7 +664,7 @@ export function UsagePage({ roster, actions, focusId, active = true }) {
       for (const [k, v] of job.patch) next.patch.set(k, v)
       colorConfirmed.current = next
     }, (failure) => {
-      if (!unmounted.current) setError(failure?.message ?? String(failure))
+      if (!unmounted.current) setFailed({ key: null, message: failure?.message ?? String(failure) })
     }).finally(() => {
       colorInFlight.current = null
       if (!unmounted.current) setColorRev(n => n + 1)
@@ -717,7 +721,10 @@ export function UsagePage({ roster, actions, focusId, active = true }) {
     flushModelColors()
   }
   useEffect(() => {
-    if (!active) return undefined
+    if (!active) {
+      setLoading(false)
+      return undefined
+    }
     let stopped = false
     let timer
     const isHidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden'
@@ -730,17 +737,20 @@ export function UsagePage({ roster, actions, focusId, active = true }) {
     const querySpan = span ? { from: span.from, to: span.to } : null
     const queryFocusId = normalizedFocusId
     const load = async () => {
+      setLoading(true)
       try {
         const value = await actionsRef.current.usage(usageQuery(queryRangeId, querySpan, queryFocusId))
         if (stopped) return
         // A large render: as a transition it yields to the browser while it runs.
         startTransition(() => setLoaded({ view: value, rangeId: queryRangeId, span: querySpan, focusId: queryFocusId }))
-        setError('')
+        setFailed({ key: '', message: '' })
+        setLoading(false)
         // While older chats are still being read, totals catch up quickly.
         schedule(value.scanning ? 3000 : 20000)
       } catch (failure) {
         if (stopped) return
-        setError(failure?.message ?? String(failure))
+        setFailed({ key: queryKey, message: failure?.message ?? String(failure) })
+        setLoading(false)
         schedule(10000)
       }
     }
@@ -980,7 +990,7 @@ export function UsagePage({ roster, actions, focusId, active = true }) {
     ]
   }
 
-  return h('div', { ref: root, className: 'bt-us', key: loadedFocusId ?? 'all', 'aria-busy': rangePending || undefined },
+  return h('div', { ref: root, className: 'bt-us', key: loadedFocusId ?? 'all', 'aria-busy': (active && rangePending && (loading || !queryFailed)) || undefined },
     h('div', { className: 'bt-us-top', 'data-tour': 'usage-tabs' },
       h(Tabs, { label: t('Time range'), value: rangeId, onChange: chooseRange, options: rangeOptions, boxRef: tabs }),
       view.scanning ? h('span', { className: 'bt-us-note', role: 'status' }, t('Still reading older chats; totals may grow.')) : null,

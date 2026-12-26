@@ -294,12 +294,13 @@ test('UsagePage keeps displayed range paired with loaded view during range reloa
   assert.equal(tree.props?.['aria-busy'], true)
   assert.equal(findAll(tree, n => n.props?.className === 'bt-us-col').length, 7)
 
-  // If the 30d request fails, error is shown while columns still stay bound to loaded 7d view (no mismatched 30d summary).
+  // If the 30d request fails, error is shown, aria-busy clears while idle, and columns still stay bound to loaded 7d view (no mismatched 30d summary).
   resolvers[1].reject(new Error('network down'))
   await Promise.resolve()
   await Promise.resolve()
   tree = harness.render(harness.React.createElement(UsagePage, { actions, roster, active: true }))
   assert.equal(findAll(tree, n => n.props?.className === 'bt-error').length, 1)
+  assert.equal(tree.props?.['aria-busy'], undefined)
   assert.equal(findAll(tree, n => n.props?.className === 'bt-us-col').length, 7)
 })
 
@@ -357,18 +358,19 @@ test('UsagePage pairs loaded view with focusId during focus switch/error and pre
   assert.equal(tree.props?.['aria-busy'], true)
   assert.equal(activeHeatCells(tree), 2)
 
-  // If the focused RPC fails, aria-busy remains set and heatmap still stays paired with loaded overview (not truncated).
+  // If the focused RPC fails, aria-busy clears while idle waiting for retry and heatmap still stays paired with loaded overview (not truncated).
   resolvers[1].reject(new Error('rpc failed'))
   await Promise.resolve()
   await Promise.resolve()
   tree = harness.render(harness.React.createElement(UsagePage, { actions, roster, active: true, focusId: 'owner:b2' }))
   assert.equal(findAll(tree, n => n.props?.className === 'bt-error').length, 1)
-  assert.equal(tree.props?.['aria-busy'], true)
+  assert.equal(tree.props?.['aria-busy'], undefined)
   assert.equal(activeHeatCells(tree), 2)
 
-  // Retry succeeds (switching back to null then owner:b2 or resolving new request): focused Writer profile + 1-day heatmap render.
+  // Switching to a new focus starts a fresh in-flight request (re-arming aria-busy) and renders focused profile + 1-day heatmap once resolved.
   tree = harness.render(harness.React.createElement(UsagePage, { actions, roster, active: true, focusId: 'owner:b1' }))
   assert.equal(resolvers.length, 3)
+  assert.equal(tree.props?.['aria-busy'], true)
   resolvers[2].resolve({ ...focusedB2, owners: [{ kind: 'bot', id: 'b1', key: 'b1', name: 'Helper' }], metaFocus: 'owner:b1' })
   await Promise.resolve()
   await Promise.resolve()

@@ -2102,3 +2102,42 @@ test('usageView falls back to overview metadata with metaFocus null for unknown 
   }
 })
 
+test('usageView scopes includeMeta (firstHour, modelTotals, dailyTotals, activeDays) and focusKey by ownerKey', async (t) => {
+  const { call, stop } = start()
+  t.after(stop)
+  // In start():
+  // - b1 (Chief): b1 (t=0, deepseek/v4-flash, 160), s-b1 (t=1h, deepseek/v4-flash, 220), s-sub (t=1h, deepseek/v4-flash, 10), s-g1 (t=1h, deepseek/v4-pro, 330)
+  // - a1 (DSH Agent): s-a1 (t=1h, deepseek/v4-flash, 77)
+  // - other: s-x (t=2h, kimi/k3, 44)
+  const otherMeta = (await call('usage', { timeZone: 'UTC', ownerKey: 'other', includeMeta: true })).value
+  assert.equal(otherMeta.firstHour, '1970-01-01 02')
+  assert.deepEqual(otherMeta.modelTotals, { 'kimi/k3': 44 })
+  assert.deepEqual(otherMeta.activeDays, ['1970-01-01'])
+
+  const agentMeta = (await call('usage', { timeZone: 'UTC', ownerKey: 'agent:a1', includeMeta: true })).value
+  assert.equal(agentMeta.firstHour, '1970-01-01 01')
+  assert.deepEqual(agentMeta.modelTotals, { 'deepseek/v4-flash': 77 })
+  assert.deepEqual(agentMeta.activeDays, ['1970-01-01'])
+
+  // focusKey targeting a different owner must not bypass ownerKey or inject that owner into owners.
+  const crossOwner = (await call('usage', { timeZone: 'UTC', ownerKey: 'other', focusKey: 'owner:b1', includeMeta: true })).value
+  assert.equal(crossOwner.metaFocus, null)
+  assert.equal(crossOwner.firstHour, '1970-01-01 02')
+  assert.deepEqual(crossOwner.modelTotals, { 'kimi/k3': 44 })
+  assert.deepEqual(crossOwner.owners.map(o => o.key), ['other'])
+
+  // focusKey targeting a model unused by ownerKey must not inject that model or leak another owner's activeDays.
+  const unusedModel = (await call('usage', { timeZone: 'UTC', ownerKey: 'other', focusKey: 'model:deepseek/v4-pro', includeMeta: true })).value
+  assert.equal(unusedModel.metaFocus, null)
+  assert.deepEqual(unusedModel.models.map(m => m.key), ['kimi/k3'])
+  assert.deepEqual(unusedModel.modelTotals, { 'kimi/k3': 44 })
+
+  // focusKey targeting a model used by ownerKey intersects both filters.
+  const usedModel = (await call('usage', { timeZone: 'UTC', ownerKey: 'b1', focusKey: 'model:deepseek/v4-pro', includeMeta: true })).value
+  assert.equal(usedModel.metaFocus, 'model:deepseek/v4-pro')
+  assert.equal(usedModel.firstHour, '1970-01-01 00')
+  assert.deepEqual(usedModel.modelTotals, { 'deepseek/v4-flash': 390, 'deepseek/v4-pro': 330 })
+  assert.deepEqual(usedModel.activeDays, ['1970-01-01'])
+})
+
+
