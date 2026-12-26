@@ -657,7 +657,7 @@ describe('importTeam', () => {
       await importTeam({ from: srcLegacyRo, to: dest5.to, workspace: dest5.workspace })
       assert.equal(readJson(join(dest5.to, 'bot', 'state.json')).browser.active, 'readonly')
 
-      // Bare legacy `plugins.slots.browser: 'readonly'` is also treated as portable and preserved.
+      // Bare legacy `plugins.slots.browser` aliases are canonicalized to `builtin:*` IDs on import.
       const srcBareSlotRo = oldHome(join(pluginRoot, 'bare-slot-ro'))
       write(join(srcBareSlotRo, 'bot', 'state.json'), JSON.stringify({
         ...TEAM,
@@ -666,8 +666,17 @@ describe('importTeam', () => {
       }))
       const dest6 = newHome(join(pluginRoot, 'bare-slot-ro'))
       await importTeam({ from: srcBareSlotRo, to: dest6.to, workspace: dest6.workspace })
-      assert.equal(readJson(join(dest6.to, 'bot', 'state.json')).plugins.slots.browser, 'readonly')
+      assert.equal(readJson(join(dest6.to, 'bot', 'state.json')).plugins.slots.browser, 'builtin:readonly')
       assert.equal(readJson(join(dest6.to, 'bot', 'state.json')).browser.active, 'readonly')
+
+      const srcBareSlotRefs = oldHome(join(pluginRoot, 'bare-slot-refs'))
+      write(join(srcBareSlotRefs, 'bot', 'state.json'), JSON.stringify({
+        ...TEAM,
+        plugins: { slots: { browser: 'refs' } },
+      }))
+      const dest7 = newHome(join(pluginRoot, 'bare-slot-refs'))
+      await importTeam({ from: srcBareSlotRefs, to: dest7.to, workspace: dest7.workspace })
+      assert.equal(readJson(join(dest7.to, 'bot', 'state.json')).plugins.slots.browser, 'builtin:bot-browser')
     } finally {
       rmSync(pluginRoot, { recursive: true, force: true })
     }

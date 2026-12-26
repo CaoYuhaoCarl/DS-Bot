@@ -3371,8 +3371,8 @@ function oversizedConsentMessage(hashError) {
             const b = cachedBundles.get(rp)
             return (!b || !isBundleResolvable(b)) && !pendingRestartPackages.has(rp)
           })
-          let stagedPrunableKey = null
-          const assertAutoHealCurrent = ({ checkPrunable = false } = {}) => {
+          const initialPrunableKey = computePrunablePkgs().join('\0')
+          const assertAutoHealCurrent = () => {
             if (stopped || isReadOnly() || slotsSuspended()) {
               throw Object.assign(new Error('Auto-heal superseded by host state.'), { code: 'bot/auto-heal-superseded' })
             }
@@ -3393,14 +3393,13 @@ function oversizedConsentMessage(hashError) {
             if (isBundleResolvable(cachedBundles.get(actualPkg)) || pendingRestartPackages.has(actualPkg)) {
               throw Object.assign(new Error('Auto-heal superseded by installed package.'), { code: 'bot/auto-heal-superseded' })
             }
-            if (checkPrunable && stagedPrunableKey !== null && computePrunablePkgs().join('\0') !== stagedPrunableKey) {
+            if (computePrunablePkgs().join('\0') !== initialPrunableKey) {
               throw Object.assign(new Error('Auto-heal superseded by bundle set change.'), { code: 'bot/auto-heal-superseded' })
             }
           }
           const applyAutoHeal = ({ syncSignature = false } = {}) => {
             const curStore = pluginStore()
             const prunablePkgs = computePrunablePkgs()
-            stagedPrunableKey = prunablePkgs.join('\0')
             const hasLiveSibling = retiredPkgs.some(rp => !prunablePkgs.includes(rp))
             const hadSlot = own(curStore.slots, slot) !== undefined
             const prevSlot = curStore.slots[slot]
@@ -3464,7 +3463,7 @@ function oversizedConsentMessage(hashError) {
                 assertAutoHealCurrent()
                 return applyAutoHeal()
               },
-              beforeCommit: () => assertAutoHealCurrent({ checkPrunable: true }),
+              beforeCommit: assertAutoHealCurrent,
               commit: () => {
                 applyAutoHeal({ syncSignature: true })
               },
