@@ -1044,6 +1044,10 @@ export function install(rt) {
         checkAccess()
         checkName()
         engineChanged = checkEngine()
+        const liveEffortRef = modelRef === undefined ? bot.model ?? bot.appliedModel : modelRef ?? bot.appliedModel
+        if ((patch.effort !== undefined || presetPick !== undefined) && liveEffortRef !== effortRef) {
+          throw new Error('The Bot model changed while editing the Bot. Try again.')
+        }
         avatar = cleanAvatar(patch.avatar, {
           previousImage: bot.avatar?.image,
           engine: engineChanged ? rt.localAgentBadge?.(modelRef) : undefined,

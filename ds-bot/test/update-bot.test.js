@@ -287,4 +287,20 @@ test('update-bot re-validates engine switch constraints after store.adopt() mid-
   assert.equal(clearRes.ok, false)
   assert.match(clearRes.error?.message ?? '', /runs on a local agent and keeps a model of it/)
   assert.equal(state().bots.b2.model, 'claude/sonnet')
+
+  // Updating effort when adopt switches b2 to a different model must be rejected instead of committing stale effortId.
+  triggered = false
+  rt.resolveEffort = async (_ref, level) => String(level)
+  const onDisk3 = JSON.parse(readFileSync(join(homeDir, 'state.json'), 'utf8'))
+  onDisk3.revision = (onDisk3.revision ?? 1) + 1
+  onDisk3.bots.b2.model = 'deepseek/v4'
+  writeFileSync(join(homeDir, 'state.json'), JSON.stringify(onDisk3))
+  rmSync(join(homeDir, 'state.lock'), { force: true })
+  await rt.refresh()
+
+  const effortRes = await call('update-bot', { id: 'b2', name: 'Writer4', effort: 'high' })
+  assert.equal(triggered, true)
+  assert.equal(effortRes.ok, false)
+  assert.match(effortRes.error?.message ?? '', /model changed while editing the Bot/)
+  assert.equal(state().bots.b2.effort, undefined)
 })

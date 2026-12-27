@@ -362,17 +362,43 @@ test('setRoomPermission computes local-agent CLI restart from live adopted room 
 
   const running = rt.setRoomPermission(liveRoom, 'workspace-write')
   assert.equal(releases.length, 1) // awaiting g1
-  // Simulate store.adopt() narrowing room permission to read-only before task loop runs.
-  liveRoom = { id: 'r1', name: 'Ops', permission: 'read-only', members: ['b1'], sessions: { b1: 'g1' } }
-  await settle(0) // finishes g1, starts t1-sid
+  await settle(0) // finishes g1, enters task loop and suspends inside resolveAgent('t1-sid') with pre-adopt workspace-write
   assert.equal(releases.length, 1)
+  // Simulate store.adopt() narrowing room permission to read-only WHILE resolveAgent('t1-sid') is in flight.
+  liveRoom = { id: 'r1', name: 'Ops', permission: 'read-only', members: ['b1'], sessions: { b1: 'g1' } }
   await settle(0) // finishes t1-sid
   await running
 
-  assert.deepEqual(writes, ['g1=read-only', 't1-sid=read-only'])
-  assert.ok(closed.includes('t1-sid'), 'task CLI launched with workspace-write must restart when adopted room narrowed to read-only')
+  assert.deepEqual(writes, ['g1=workspace-write', 't1-sid=read-only'])
+  assert.ok(closed.includes('t1-sid'), 'task CLI launched with workspace-write must restart when adopted room narrows during resolveAgent')
   assert.equal(rt.forgetRoomPermissions('r1'), true)
   assert.equal(rt.forgetRoomPermissions('r1'), false)
+})
+
+test('non-staged setPermission stops on forgetBotPermissions/onAdopted delete and reconciles own sessions after mid-call adopt (#2561)', async () => {
+  // 1. Deletion via onAdopted stops in-flight non-staged setPermission from writing stale Bot Sessions.
+  const run1 = runtime({ hold: true, more: ['read-only'] })
+  run1.bots.b1 = { id: 'b1', name: 'Ada', permission: 'read-only', tasks: [] }
+  const pDel = run1.rt.setPermission(run1.bots.b1, 'danger-full-access', false)
+  assert.equal(run1.releases.length, 1)
+  delete run1.bots.b1
+  run1.fireAdopted()
+  while (run1.releases.length) await run1.settle(0)
+  await pDel
+  assert.deepEqual(run1.writes, [])
+
+  // 2. Adopt landing between own() and groups() reconciles own() so chat and group never split presets.
+  const run2 = runtime({ hold: true, more: ['read-only'] })
+  run2.bots.b1 = { id: 'b1', name: 'Ada', permission: 'read-only', tasks: [] }
+  const pAdopt = run2.rt.setPermission(run2.bots.b1, 'danger-full-access', false)
+  assert.equal(run2.releases.length, 1) // own b1-chat
+  await run2.settle(0) // writes b1-chat=danger-full-access, then starts b1-group
+  assert.equal(run2.releases.length, 1) // b1-group
+  run2.bots.b1 = { id: 'b1', name: 'Ada', permission: 'read-only', tasks: [] }
+  run2.fireAdopted()
+  while (run2.releases.length) await run2.settle(0)
+  await pAdopt
+  assert.deepEqual(run2.writes, ['b1-chat=danger-full-access', 'b1-group=read-only', 'b1-chat=read-only'])
 })
 
 test('non-staged setPermission reaches group tasks added after start in a previously cleared room (#2561)', async () => {

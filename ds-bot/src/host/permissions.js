@@ -29,10 +29,14 @@ export function install(rt) {
   const stagedSessions = new Map()
 
   // `name` may be a function: it is read once the agent resolves, so a change asked
-  // for while the resolve ran wins over the one still being applied.
+  // for while the resolve ran wins over the one still being applied. `restartCli`
+  // may also be a callback receiving the resolved preset so restart decisions see
+  // post-await adopted permissions instead of freezing a pre-resolve snapshot.
   async function preparePreset(sessionId, name, restartCli) {
     const agent = await rt.resolveAgent(sessionId)
-    if (restartCli && (typeof name === 'function' ? name() : name)) await rt.closeLocalAgentSession?.(sessionId, 'the permission mode changed')
+    const resolved = typeof name === 'function' ? name() : name
+    const shouldRestart = typeof restartCli === 'function' ? Boolean(restartCli(resolved)) : Boolean(restartCli)
+    if (shouldRestart && resolved) await rt.closeLocalAgentSession?.(sessionId, 'the permission mode changed')
     return (wanted = typeof name === 'function' ? name() : name, clearPolicy = true) =>
       writePreset(agent, sessionId, wanted, clearPolicy)
   }
@@ -81,7 +85,9 @@ export function install(rt) {
   const requests = new Map()
   const roomRequests = new Map()
   const roomKey = room => room?.id ?? room
+  let adoptVersion = 0
   rt.onAdopted?.(() => {
+    adoptVersion += 1
     for (const [botId, request] of requests) {
       const live = rt.botOf?.(botId)
       if (live === undefined) requests.delete(botId)
@@ -203,23 +209,25 @@ export function install(rt) {
     }
     // Only the non-staged edit can write after yielding; preserve newer room requests there.
     const roomRequestsAtStart = new Map(roomRequests)
+    let syncedAdopt = adoptVersion
+    const requestActive = () => requests.get(botId) === request && request.seq === mine
     // The preset is written before its first await: a request still being applied
     // then reads the one asked for last.
     cancelReviews()
     currentBot().permission = wanted
     // The preset for one Session is read once its agent resolves: undefined once a
-    // newer request exists, so a superseded request writes no more Sessions — every
-    // Session the Bot has ends at the value the newest request actually applied.
+    // newer request exists or the Bot was deleted, so a superseded request writes no more
+    // Sessions — every Session the Bot has ends at the value the newest request applied.
     const applyTo = (sessionId, room = roomOfSession(sessionId)) => setPreset(sessionId, () => {
       const liveRoom = room === undefined ? undefined : (room.id === undefined ? room : rt.roomOf?.(room.id) ?? room)
       const liveKey = liveRoom === undefined ? undefined : roomKey(liveRoom)
-      return request.seq === mine
+      return requestActive()
         && (!liveRoom || (!liveRoom.permission && roomRequests.get(liveKey) === roomRequestsAtStart.get(liveKey)))
-        ? currentBot().permission : undefined
+        ? (currentBot().permission ?? presets().catalog().defaultPreset) : undefined
     }, true)
     const groups = async (warnFail) => {
       for (const sessionId of groupSessions()) {
-        if (request.seq !== mine) break
+        if (!requestActive()) break
         if (roomOfSession(sessionId)?.permission) continue
         await applyTo(sessionId).catch(warnFail)
       }
@@ -227,12 +235,12 @@ export function install(rt) {
     try {
       let applied
       for (const sessionId of own()) {
-        if (request.seq !== mine) break
+        if (!requestActive()) break
         applied = await applyTo(sessionId)
       }
-      if (applied !== undefined) request.applied = applied
+      if (applied !== undefined && requestActive() && adoptVersion === syncedAdopt) request.applied = applied
     } catch (error) {
-      if (request.seq === mine) {
+      if (requestActive()) {
         // A change that fails halfway leaves Sessions on the preset it asked for: the
         // preset goes back on every one of them, including when the Bot had none before,
         // where it is the default that Bot ran on. Rolling only the field back would tell
@@ -244,13 +252,13 @@ export function install(rt) {
         const warnFail = error => rt.warn('ds-bot: permission for %s not restored: %s', target.name, error)
         // Read through the staleness check, like applyTo: a newer request that applies to
         // a Session while this rollback waits on it must not be written over afterwards.
-        const restoreTo = (sessionId) => setPreset(sessionId, () => (request.seq === mine ? roomOfSession(sessionId)?.permission ?? fallback : undefined))
+        const restoreTo = (sessionId) => setPreset(sessionId, () => (requestActive() ? roomOfSession(sessionId)?.permission ?? fallback : undefined))
         for (const sessionId of own()) {
-          if (request.seq !== mine) break
+          if (!requestActive()) break
           await restoreTo(sessionId).catch(warnFail)
         }
         for (const sessionId of groupSessions()) {
-          if (request.seq !== mine) break
+          if (!requestActive()) break
           if (roomOfSession(sessionId)?.permission) continue
           await restoreTo(sessionId).catch(warnFail)
         }
@@ -258,6 +266,15 @@ export function install(rt) {
       throw error
     }
     await groups(error => rt.warn('ds-bot: permission for %s in a group not applied: %s', currentBot().name, error))
+    // If store.adopt() replaced the Bot from disk between own() and groups(), re-sync own()
+    // so the Bot's own chat/tasks never stay on a wider preset than its adopted group Sessions.
+    if (requestActive() && adoptVersion !== syncedAdopt) {
+      syncedAdopt = adoptVersion
+      for (const sessionId of own()) {
+        if (!requestActive()) break
+        await applyTo(sessionId).catch(error => rt.warn('ds-bot: permission for %s not reconciled after adopt: %s', currentBot().name, error))
+      }
+    }
   }
 
   // A group's preset, or null when each member uses its own.
@@ -300,19 +317,20 @@ export function install(rt) {
       for (const task of activeTasksOf(bot)) {
         if (roomRequests.get(key) !== request) break
         if (task.roomId !== room.id) continue
-        const liveBot = rt.botOf?.(botId) ?? bot
-        const requested = currentRoom().permission ?? liveBot.permission ?? service.catalog().defaultPreset
-        const requestedPreset = requested === 'review' ? 'workspace-write' : requested
-        const launchPreset = rt.localAgentLaunchPreset?.(task.sessionId)
-        // The adapter records the mode the live CLI actually opened with, including
-        // the profile default and opens that raced with an earlier settings request.
-        const restart = launchPreset === undefined || launchPreset !== requestedPreset
+        const restartFor = (resolved) => {
+          if (!resolved) return false
+          const requestedPreset = resolved === 'review' ? 'workspace-write' : resolved
+          const launchPreset = rt.localAgentLaunchPreset?.(task.sessionId)
+          // The adapter records the mode the live CLI actually opened with, including
+          // the profile default and opens that raced with an earlier settings request.
+          return launchPreset === undefined || launchPreset !== requestedPreset
+        }
         await setPreset(task.sessionId, () => {
           const activeRoom = currentRoom()
           return roomRequests.get(key) === request
             && (activeRoom.permission !== undefined || requests.get(botId)?.seq === seq)
             ? activeRoom.permission ?? (rt.botOf?.(botId) ?? bot).permission ?? service.catalog().defaultPreset : undefined
-        }, restart)
+        }, restartFor)
           .catch(error => rt.warn('ds-bot: permission for task %s of %s in %s not applied: %s', task.id, bot.name, currentRoom().name, error))
       }
     }
