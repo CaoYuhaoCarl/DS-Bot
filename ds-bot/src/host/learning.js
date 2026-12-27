@@ -761,6 +761,14 @@ export function install(rt) {
     || isPrivateOrArchivedPrivate(entry?.botId)
     || (entry?.private !== false && !isProvenNonPrivateBotId(entry?.botId))
   )
+  // Fail closed on prompt-level cross-provider routing for legacy/deleted-Bot records
+  // or proposals whose `botId` is present and not proven non-private, without falsely
+  // stamping `private: true` onto newly created Public Bot proposals.
+  const isBotOwnedItemPrivacyRestricted = item => (
+    item?.private === true
+    || isPrivateOrArchivedPrivate(item?.botId)
+    || (item?.botId !== undefined && item?.private !== false && !isProvenNonPrivateBotId(item?.botId))
+  )
   const agentsQueueKey = (folder, botId, botIsPrivate) => (botIsPrivate ? `private:${botId}:${folder}` : folder)
   const agentsQueueFolder = (key, group) => {
     if (typeof group?.folder === 'string' && group.folder !== '') return group.folder
@@ -848,7 +856,7 @@ export function install(rt) {
     return rt.auxiliaryShot(bot, system, text, tag, options)
   }
 
-  async function reviewSkill(bot, records, { agentsMd, pendingAgentsEdits = [], queuedAgentsLines = [], instructions, memoryLines = [], signal, privacyRestricted: extraPrivacyRestricted = false } = {}) {
+  async function reviewSkill(bot, records, { agentsMd, pendingAgentsEdits = [], queuedAgentsLines = [], instructions, memoryLines = [], signal, privacyRestricted: extraPrivacyRestricted = false, promptPrivacyRestricted = false } = {}) {
     const skills = skillsOf()
     const learned = learnedOf(bot)
     const teamLearnedCount = teamLearnedCountOf(skills)
@@ -900,6 +908,8 @@ export function install(rt) {
       || isPrivateOrArchivedPrivate(bot.id)
       || records.some(item => item?.private === true || isPrivateOrArchivedPrivate(item?.botId))
     const privacyRestricted = sourcePrivate
+      || Boolean(promptPrivacyRestricted)
+      || records.some(isBotOwnedItemPrivacyRestricted)
       || declinedSkills.some(isDeclinePrivacyRestricted)
     const isValidSkillReply = (raw) => {
       const parsed = parseJson(raw)
@@ -981,6 +991,7 @@ export function install(rt) {
       || isPrivateOrArchivedPrivate(bot.id)
       || records.some(item => item?.private === true || isPrivateOrArchivedPrivate(item?.botId))
     const privacyRestricted = sourcePrivate
+      || records.some(isBotOwnedItemPrivacyRestricted)
       || declinedAgents.some(isDeclinePrivacyRestricted)
     const isValidAgentsReply = (raw) => {
       const parsed = agentsAnswer(raw, current)
@@ -1668,13 +1679,17 @@ export function install(rt) {
                 .map(item => ({
                   text: scrubReference(item.text).trim(),
                   private: fromPrivateQueue || item.private === true || isPrivateOrArchivedPrivate(item.botId),
+                  promptPrivate: fromPrivateQueue || isBotOwnedItemPrivacyRestricted(item),
                 }))
             })
             .filter(item => Boolean(item.text))
             .slice(-12)
           const queuedAgentsLines = queuedAgentsItems.map(item => item.text)
-          const queuedContextPrivate = pendingAgentsProposals.some(entry => entry?.private === true || isPrivateOrArchivedPrivate(entry?.botId))
+          const queuedSourcePrivate = pendingAgentsProposals.some(entry => entry?.private === true || isPrivateOrArchivedPrivate(entry?.botId))
             || queuedAgentsItems.some(item => item.private)
+          const queuedPromptPrivate = queuedSourcePrivate
+            || pendingAgentsProposals.some(isBotOwnedItemPrivacyRestricted)
+            || queuedAgentsItems.some(item => item.promptPrivate)
           const proposal = await reviewSkill(bot, records, {
             agentsMd,
             pendingAgentsEdits,
@@ -1682,7 +1697,8 @@ export function install(rt) {
             instructions,
             memoryLines,
             signal,
-            privacyRestricted: queuedContextPrivate,
+            privacyRestricted: queuedSourcePrivate,
+            promptPrivacyRestricted: queuedPromptPrivate,
           })
           if (stopped) return made
           if (!active()) break

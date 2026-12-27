@@ -1859,6 +1859,191 @@ test('memory-tidy shrinks fallback selection back to default keeperBudget when k
   // Auxiliary received all 60 entries (auxBudget 32,000), while undeclared keeper fallback shrank to TIDY_CHARS_DEFAULT (24,000)!
   assert.doesNotMatch(promptOf(env.requests[0]), /other entries are not included in this pass/)
   assert.match(promptOf(env.requests[1]), /other entries are not included in this pass/, 'fallback to undeclared-window keeper must shrink back to TIDY_CHARS_DEFAULT')
+
+  // Even when 24k reselection drops below minEntries (e.g. 4 large entries totaling ~30 KiB with minEntries=4),
+  // fallback to an undeclared keeper must STILL shrink to <= 24k instead of sending all 30 KiB!
+  const smallCountHome = mkdtempSync(join(tmpdir(), 'ds-bot-aux-tidy-shrink-min-'))
+  const largeLines = [
+    '# Memory',
+    '',
+    `- [id:lg1 updated:2026-10-01] lg fact 1 ${'x'.repeat(8_500)}`,
+    `- [id:lg2 updated:2026-10-01] lg fact 2 ${'x'.repeat(8_500)}`,
+    `- [id:lg3 updated:2026-10-01] lg fact 3 ${'x'.repeat(8_500)}`,
+    '- [id:lg4 updated:2026-10-01] lg fact 4 short tail',
+    '',
+  ]
+  seedMemoryFile(join(smallCountHome, 'memory', 'bots', 'b2'), 'MEMORY.md', largeLines)
+  const envMin = start({
+    home: smallCountHome,
+    config: { memoryTidyEntriesMin: 4 },
+    modelInfo: (provider, model) => (
+      provider === 'openai' && model === 'gpt-mini'
+        ? { context: { contextWindow: 200_000 }, defaultMaxTokens: 16_384 }
+        : {}
+    ),
+    replies: [
+      new Error('503 large auxiliary unavailable'),
+      JSON.stringify({ changes: [] }),
+    ],
+  })
+  t.after(() => envMin.stop())
+  await envMin.call('state')
+  assert.equal((await envMin.call('set-prefs', { auxiliaryModel: 'openai/gpt-mini' })).ok, true)
+
+  await envMin.rt.tidyMemoryNow('bot:b2')
+  assert.deepEqual(envMin.requests.map(routeOf), ['openai/gpt-mini', 'deepseek/v4'])
+  assert.doesNotMatch(promptOf(envMin.requests[0]), /other entries are not included in this pass/)
+  assert.match(promptOf(envMin.requests[1]), /other entries are not included in this pass/, 'fallback must still shrink to 24k even when reselected count < minEntries')
+})
+
+test('resolveShotRoute keeps authorizedProvider consistent when bot.model is unset and desiredModel differs from defaultModel', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-aux-auth-provider-'))
+  seedMemoryFile(join(home, 'memory', 'bots', 'b3'), 'MEMORY.md', makeMemoryLines('ap', 5))
+  const seed = makeTeam()
+  seed.bots.b3.instructions = 'ONLY_FOR_OPENAI_PROVIDER_SECRET_PROMPT'
+  const env = start({
+    home,
+    seed,
+    replies: [
+      // 1. Cross-provider auxiliary (deepseek/flash) for b3 (desiredModel=openai/gpt-mini, defaultModel=deepseek/v4)
+      //    MUST treat deepseek/flash as cross-provider and strip b3's instructions!
+      JSON.stringify({ changes: [] }),
+      // 2. Same-provider auxiliary (openai/gpt-mini) on profileChanged (forbidCrossProvider: true)
+      //    MUST treat openai/gpt-mini as same-provider and include b3's instructions!
+      JSON.stringify({ changes: [] }),
+    ],
+  })
+  t.after(() => env.stop())
+  // Simulate desiredModel returning openai/gpt-4o (provider 'openai') while defaultModel is deepseek/v4 (provider 'deepseek'),
+  // with b3.model and b3.appliedModel unset.
+  const origDesired = env.rt.desiredModel
+  env.rt.desiredModel = async bot => (bot?.id === 'b3' ? 'openai/gpt-4o' : origDesired(bot))
+  await env.call('state')
+
+  assert.equal((await env.call('set-prefs', { auxiliaryModel: 'deepseek/flash' })).ok, true)
+  await env.rt.tidyMemoryNow('bot:b3')
+  assert.equal(routeOf(env.requests[0]), 'deepseek/flash')
+  assert.doesNotMatch(promptOf(env.requests[0]), /ONLY_FOR_OPENAI_PROVIDER_SECRET_PROMPT/, 'must strip instructions when auxiliary matches defaultModel but differs from desiredModel')
+
+  assert.equal((await env.call('set-prefs', { auxiliaryModel: 'openai/gpt-mini' })).ok, true)
+  assert.equal((await env.call('update-bot', { id: 'b3', instructions: 'ONLY_FOR_OPENAI_PROVIDER_SECRET_PROMPT_V2' })).ok, true)
+  await env.rt.tidyMemoryNow('bot:b3')
+  assert.equal(routeOf(env.requests[1]), 'openai/gpt-mini', 'same-provider auxiliary matching desiredModel must pass forbidCrossProvider')
+  assert.match(promptOf(env.requests[1]), /ONLY_FOR_OPENAI_PROVIDER_SECRET_PROMPT_V2/)
+})
+
+test('resolveWindow keeps tighter gateway defaultInputCeiling even when limitWindow is set, while unlocking room when declaredMaxTokens explains the ceiling', async (t) => {
+  // Case A: limitWindow=100,000 with parsedReserve=80,000 (> declaredMaxTokens=65,536) -> defaultInputCeiling=20,000 must NOT be dropped!
+  const envParsedOver = start({
+    modelInfo: (provider, model) => (
+      provider === 'openai' && model === 'gpt-mini'
+        ? { context: { contextWindow: 128_000 }, defaultMaxTokens: 65_536 }
+        : { context: { contextWindow: 128_000 }, defaultMaxTokens: 64_000 }
+    ),
+  })
+  t.after(() => envParsedOver.stop())
+  await envParsedOver.call('state')
+  assert.equal((await envParsedOver.call('set-prefs', { auxiliaryModel: 'openai/gpt-mini' })).ok, true)
+  envParsedOver.rt.contextRuntime.learnWindowCeiling(
+    { provider: 'openai', model: 'gpt-mini' },
+    { message: 'This model\'s maximum context length is 100000 tokens. However, you requested 105000 tokens (25000 in the messages, 80000 in the completion).' },
+  )
+  assert.equal(await envParsedOver.rt.usableWindowFor(envParsedOver.rt.botOf('b2'), { includeAuxiliary: true }), 20_000)
+
+  // Case B: limitWindow=100,000 with unparsed combined overflow at lastInputTokens=30,000 -> defaultInputCeiling=27,000 (< floor((100k-65536)*0.9)=31,017) must NOT be dropped!
+  const envInferredTighter = start({
+    modelInfo: (provider, model) => (
+      provider === 'openai' && model === 'gpt-mini'
+        ? { context: { contextWindow: 128_000 }, defaultMaxTokens: 65_536 }
+        : { context: { contextWindow: 128_000 }, defaultMaxTokens: 64_000 }
+    ),
+  })
+  t.after(() => envInferredTighter.stop())
+  await envInferredTighter.call('state')
+  assert.equal((await envInferredTighter.call('set-prefs', { auxiliaryModel: 'openai/gpt-mini' })).ok, true)
+  envInferredTighter.rt.contextRuntime.learnWindowCeiling(
+    { provider: 'openai', model: 'gpt-mini' },
+    {
+      message: 'This model\'s maximum context length is 100000 tokens. Input tokens plus max_tokens exceeds model context window.',
+      lastInputTokens: 30_000,
+    },
+  )
+  assert.equal(await envInferredTighter.rt.usableWindowFor(envInferredTighter.rt.botOf('b2'), { includeAuxiliary: true }), 27_000)
+
+  // Case C: limitWindow=64,000 with parsedReserve=48,000 === declaredMaxTokens=48,000 -> explainedByDeclaredReserve=true -> unlocks 64,000 - 16,384 = 47,616!
+  const envExplained = start({
+    modelInfo: (provider, model) => (
+      provider === 'openai' && model === 'gpt-mini'
+        ? { context: { contextWindow: 128_000 }, defaultMaxTokens: 48_000 }
+        : { context: { contextWindow: 128_000 }, defaultMaxTokens: 64_000 }
+    ),
+  })
+  t.after(() => envExplained.stop())
+  await envExplained.call('state')
+  assert.equal((await envExplained.call('set-prefs', { auxiliaryModel: 'openai/gpt-mini' })).ok, true)
+  envExplained.rt.contextRuntime.learnWindowCeiling(
+    { provider: 'openai', model: 'gpt-mini' },
+    { message: 'This model\'s maximum context length is 64000 tokens. However, you requested 70000 tokens (22000 in the messages, 48000 in the completion).' },
+  )
+  assert.equal(await envExplained.rt.usableWindowFor(envExplained.rt.botOf('b2'), { includeAuxiliary: true }), 47_616)
+})
+
+test('learning fails closed on prompt-level cross-provider routing for legacy unproven botId records without tainting public proposals', async (t) => {
+  const folder = realpathSync(makeProjectDir(t, '# Shared Project\n- Keep builds green.\n'))
+  const seed = makeTeam()
+  seed.bots.b2.workDir = folder
+  const env = start({
+    seed,
+    replies: [
+      JSON.stringify({
+        action: 'create',
+        name: 'public-after-legacy-queue',
+        description: 'Public Bot skill unaffected by legacy unproven queue record.',
+        content: '1. Keep formatting tidy.',
+        why: 'User asked.',
+      }),
+    ],
+    history: { b2: [...DEFAULT_CHAT] },
+    learningSeed: {
+      pending: { b2: ['b2'] },
+      proposals: {
+        // Open proposal on b3 keeps agentsPending queued (Phase 2 skips folder while b3 holds an open card,
+        // and Phase 3 on b2 reads queuedAgentsItems containing the legacy deleted-Bot record!).
+        'p-open-agents': {
+          id: 'p-open-agents',
+          kind: 'agents',
+          botId: 'b3',
+          folder,
+          edits: [{ op: 'add', text: '- Keep CI clean.' }],
+          at: 1,
+        },
+      },
+      agentsPending: {
+        [folder]: {
+          folder,
+          records: [
+            {
+              text: 'User: LEGACY_UNPROVEN_BOT_RECORD: always check logs.',
+              owner: true,
+              botId: 'deleted-legacy-bot-not-in-archives',
+              time: 1,
+              order: 1,
+            },
+          ],
+        },
+      },
+    },
+  })
+  t.after(() => env.stop())
+  await env.call('state')
+  assert.equal((await env.call('set-prefs', { auxiliaryModel: 'openai/gpt-mini' })).ok, true)
+
+  await env.rt.learningRun()
+  assert.equal(env.requests.length, 1)
+  assert.equal(routeOf(env.requests[0]), 'deepseek/v4', 'legacy unproven botId in queuedAgentsItems must fail closed against cross-provider auxiliaryModel')
+  const skillProp = Object.values(env.learningState().proposals).find(p => p.kind === 'skill')
+  assert.ok(skillProp)
+  assert.equal(skillProp.private, undefined, 'unproven prompt-level record must NOT stamp private:true onto Public Bot proposal')
 })
 
 test('isValidTidyReply rejects nonexistent about topics and topic-to-topic moves while allowing move-then-about', () => {

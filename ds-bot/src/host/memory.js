@@ -3251,7 +3251,7 @@ export function install(rt) {
     const own = splitRef(await rt.desiredModel(bot))
     const localOwn = rt.isLocalAgentRoute?.(own?.provider) === true
     if (reviewRoute !== undefined && !localOwn) {
-      const authorizedProvider = configured?.provider ?? splitRef(await rt.defaultModel())?.provider
+      const authorizedProvider = configured?.provider ?? own?.provider ?? splitRef(await rt.defaultModel())?.provider
       return { route: reviewRoute, authorizedProvider }
     }
     const route = own ?? splitRef(await rt.defaultModel())
@@ -3445,7 +3445,10 @@ export function install(rt) {
       return privacyRestricted ? undefined : route
     }
     if (rt.localAgentOf?.(bot) !== undefined) return undefined
-    const ownRef = splitRef(bot.model ?? bot.appliedModel ?? state.prefs.defaultBotModel)
+    // Use only the Bot's own configured/applied model here (not `state.prefs.defaultBotModel`,
+    // which only initializes new Bots at create time while `desiredModel(bot)` / `resolveShotRoute`
+    // fall back to `rt.defaultModel()` when `bot.model` is unset).
+    const ownRef = splitRef(bot.model ?? bot.appliedModel)
     const ownProvider = ownRef?.provider
     // Local-agent Bots always stay on their own CLI (avoiding duplicate CLI retries
     // and mismatched summary failure cache keys).

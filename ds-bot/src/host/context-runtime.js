@@ -970,13 +970,25 @@ export function install(rt) {
       const baseUsable = nextWindow - nextReserve >= MIN_LEARNED_WINDOW
         ? nextWindow - nextReserve
         : Math.floor(nextWindow / 2)
+      // Only drop `defaultInputCeiling` when reducing `outputCap` below
+      // `observedDeclaredMaxTokens` genuinely explains the ceiling on a known
+      // `limitWindow`; preserve it whenever `limitWindow` is unknown or the
+      // gateway enforced a reserve/cliff tighter than `limitWindow - declaredMaxTokens`.
+      const explainedByDeclaredReserve = entry.limitWindow !== undefined
+        && entry.defaultInputCeiling !== undefined
+        && observedDeclaredMaxTokens !== undefined
+        && observedDeclaredMaxTokens !== null
+        && (entry.defaultReserve !== undefined
+          ? entry.defaultReserve <= observedDeclaredMaxTokens
+            && entry.defaultInputCeiling >= entry.limitWindow - observedDeclaredMaxTokens
+          : entry.defaultInputCeiling >= Math.floor((entry.limitWindow - observedDeclaredMaxTokens) * 0.9))
       const defaultScoped = effectiveMaxTokens === undefined
-        || (entry.limitWindow === undefined
-            && explicitRouteMaxTokens === undefined
+        || (explicitRouteMaxTokens === undefined
             && outputCap !== undefined
             && observedDeclaredMaxTokens !== undefined
             && observedDeclaredMaxTokens !== null
-            && effectiveMaxTokens < observedDeclaredMaxTokens)
+            && effectiveMaxTokens < observedDeclaredMaxTokens
+            && !explainedByDeclaredReserve)
         ? entry.defaultInputCeiling
         : undefined
       const explicitKey = effectiveMaxTokens ?? fallbackExplicitMaxTokens

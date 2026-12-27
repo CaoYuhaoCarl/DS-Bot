@@ -329,7 +329,7 @@ export function installTidy(rt, memory) {
       }
     } else if (auxiliaryExpandedBeyondDefault && selected.length >= minEntries) {
       const reselected = selectTidyEntries(open, keeperBudget, priorSkipKeys)
-      if (reselected.selected.length !== selected.length && reselected.selected.length >= minEntries) {
+      if (reselected.selected.length !== selected.length && reselected.selected.length > 0) {
         keeperSelection = reselected
       }
     }
