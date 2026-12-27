@@ -542,6 +542,8 @@ test('#3819: a second OAuth probe gets sign-in guidance without another upstream
   assert.equal(warnings, 3)
 
   await setToken('renewed')
+  await rt.connectorsInternals.sync()
+  assert.equal(statuses.has('srv'), false, 'replacing OAuth token in Secrets clears stale needs-sign-in status on mounted fiber')
   assert.deepEqual((await probe(4)).result, {}, 'replacing the access credential unblocks requests')
   assert.equal(hits, 4)
 
@@ -675,6 +677,96 @@ test('#3819: invalid_grant and missing OAuth metadata arm credential-scoped 401 
   await rt.secretEndpoint('secret-set', { name: 'CONNECTOR_NOMETA_TOKEN', value: 'fresh-at', scope: [] })
   assert.deepEqual((await probe('nometa', 9)).result, { ok: true })
   assert.equal(hits, hitsBeforeNoMeta + 2)
+})
+
+test('#3819: in-flight single-flight refresh re-runs after retry or refresh-token rotation and drops stale transient errors', async (t) => {
+  let tokenGrants = 0
+  let releaseFirstGrant
+  let firstGrantEntered
+  const firstGrantStarted = new Promise(resolve => { firstGrantEntered = resolve })
+  const firstGrantGate = new Promise(resolve => { releaseFirstGrant = resolve })
+  let firstMode = 'invalid_grant'
+  const home = teamHome({
+    connectors: {
+      srv: {
+        custom: { name: 'Srv', url: 'https://mcp.example/mcp', oauth: true },
+        oauth: { authorizationServerUrl: 'https://as.test', resource: 'https://mcp.example/mcp', issuer: 'https://as.test', tokenEndpointOrigin: 'https://as.test' },
+        client: { via: 'dcr', clientId: 'dcr-1', authorizationServerOrigin: 'https://as.test', issuer: 'https://as.test', tokenEndpointOrigin: 'https://as.test' },
+        tokenExpiresAt: Date.now() - 1000,
+      },
+    },
+  })
+  const ctx = fakeContext()
+  ctx.get = name => name === 'loader' ? { import: async () => ({ default: {} }) } : undefined
+  mounts(ctx)
+  const rt = createRuntime(ctx, { home, github: false })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  await rt.load(); await rt.loadSecrets()
+  await rt.secretEndpoint('secret-set', { name: 'CONNECTOR_SRV_TOKEN', value: 'expired-at', scope: [] })
+  await rt.secretEndpoint('secret-set', { name: 'CONNECTOR_SRV_REFRESH', value: 'rt-old', scope: [] })
+
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    const href = String(url?.url ?? url)
+    if (href.includes('oauth-authorization-server')) return json({ ...AS, issuer: 'https://as.test', token_endpoint: 'https://as.test/token' })
+    if (href === 'https://as.test/token') {
+      tokenGrants++
+      const body = String(init?.body ?? '')
+      if (tokenGrants === 1) {
+        firstGrantEntered()
+        await firstGrantGate
+        if (firstMode === 'transient') return new Response('upstream 500', { status: 500 })
+        return json({ error: 'invalid_grant' }, 400)
+      }
+      if (body.includes('refresh_token=rt-fresh')) return json({ access_token: 'fresh-at', refresh_token: 'rt-fresh-2', expires_in: 3600, token_type: 'Bearer' })
+      return json({ error: 'invalid_grant' }, 400)
+    }
+    return new Response('', { status: 404 })
+  }
+  t.after(() => { globalThis.fetch = realFetch })
+
+  const { refreshConnector, gatewayTargetOf, statuses } = rt.connectorsInternals
+  // 1. Start job1 with (retry=0, rt-old) and hold it at the AS token endpoint.
+  const job1 = refreshConnector('srv', gatewayTargetOf('srv'))
+  await firstGrantStarted
+  // While job1 is in flight, user replaces the refresh token secret (digest changes while access token stays expired-at).
+  await rt.secretEndpoint('secret-set', { name: 'CONNECTOR_SRV_REFRESH', value: 'rt-fresh', scope: [] })
+  const job2 = refreshConnector('srv', gatewayTargetOf('srv'))
+  releaseFirstGrant()
+  assert.equal(await job1, false)
+  assert.equal(await job2, true, 'post-secret-rotation caller must re-run refresh instead of stopping on stale job1')
+  assert.equal(tokenGrants, 2)
+  assert.equal(rt.secretValue('CONNECTOR_SRV_TOKEN'), 'fresh-at')
+
+  // 2. Stale pre-retry transient 500 must not overwrite post-retry status, and post-retry caller still arms needs-sign-in.
+  await rt.secretEndpoint('secret-set', { name: 'CONNECTOR_SRV_REFRESH', value: 'rt-bad', scope: [] })
+  tokenGrants = 0
+  firstMode = 'transient'
+  let releaseTransient
+  const transientEntered = new Promise(resolve => { firstGrantEntered = resolve })
+  const transientGate = new Promise(resolve => { releaseTransient = resolve })
+  releaseFirstGrant = () => releaseTransient()
+  // Re-wire gate for tokenGrants === 1
+  const prevFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    const href = String(url?.url ?? url)
+    if (href === 'https://as.test/token' && tokenGrants === 0) {
+      tokenGrants++
+      firstGrantEntered()
+      await transientGate
+      return new Response('upstream 500', { status: 500 })
+    }
+    return prevFetch(url, init)
+  }
+  const staleJob = refreshConnector('srv', gatewayTargetOf('srv'))
+  await transientEntered
+  await rt.connectorEndpoint('connector-retry', { id: 'srv' })
+  const postRetryJob = refreshConnector('srv', gatewayTargetOf('srv'))
+  releaseTransient()
+  assert.equal(await staleJob, false)
+  assert.equal(await postRetryJob, false)
+  assert.equal(statuses.get('srv')?.state, 'needs-sign-in', 'post-retry caller must arm needs-sign-in and not be clobbered by stale transient error')
+  assert.equal(tokenGrants, 2)
 })
 
 test('#3819: legacy no-client, oauth-lock, and tainted terminal failures suppress 401 loops, and staggered concurrent 401s retry with refreshed token', async (t) => {

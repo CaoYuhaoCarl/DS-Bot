@@ -238,6 +238,7 @@ export function createGateway({ credential, readOnly, needsSignIn, onUnauthorize
         // Single end-to-end deadline covering initialize, OAuth refresh, body reads, and notifications/initialized.
         const initSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(initTimeout)])
         const sendInit = async (target) => {
+          if (needsSignIn?.(id)) return undefined
           let upstream = await sendUpstream(id, target, 'POST', session.init.path, session.init.headers, session.init.body, initSignal)
           if (upstream.statusCode === 401) {
             let retried = false
