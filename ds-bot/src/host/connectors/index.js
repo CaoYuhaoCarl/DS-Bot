@@ -411,7 +411,7 @@ export function install(rt) {
     const fp = await fingerprint(id)
     if (mounts.get(id)?.fp === fp) return
     await unmount(id)
-    statuses.set(id, { state: 'connecting', owner: 'mount' })
+    if (!refreshBlocked(id)) statuses.set(id, { state: 'connecting', owner: 'mount' })
     try {
       const plugin = await loadMcpPlugin()
       if (stopped || isCatalogCapabilityCollision(id)) return
@@ -638,10 +638,11 @@ export function install(rt) {
     await resolveConnectorSecrets()
     for (const id of mounts.keys()) {
       const missing = !hasCredential(id) || isCatalogCapabilityCollision(id)
-      if (force || missing) await unmount(id, { invalidate: missing })
+      if (missing || (force && !refreshBlocked(id))) await unmount(id, { invalidate: missing })
     }
     for (const entry of entries()) {
       if (entry.id === 'mail' || entry.id === 'x' || !hasCredential(entry.id)) continue
+      if (refreshBlocked(entry.id)) continue
       await mountOne(entry.id)
     }
   }
@@ -1187,33 +1188,53 @@ export function install(rt) {
   function refreshBlocked(id, { direct = false } = {}) {
     const status = statuses.get(id)
     if (status?.state !== 'needs-sign-in') return false
+    // Gateway 401 paths pass `sent` (direct: false) and stay suppressed after oauth-lock until
+    // retry/re-sign-in; direct internal refresh calls still re-check once AS metadata recovers.
     if (direct && status.oauthLock === true) return false
     if (status.refreshBlockedEpoch !== epochOf(id) || status.refreshBlockedRetry !== retryOf(id)) return false
     return status.digest === credentialDigest(id)
   }
 
   // One refresh per connector at a time; read-only windows never write.
-  function refreshConnector(id, sent) {
-    if (isCatalogCapabilityCollision(id)) return Promise.resolve(false)
-    if (refreshes.has(id)) return refreshes.get(id)
+  async function refreshConnector(id, sent) {
+    if (isCatalogCapabilityCollision(id)) return false
+    const readOnly = rt.readOnly()
+    if (readOnly !== undefined) {
+      await rt.loadSecrets()
+      return false
+    }
+    // Wait for any in-flight `finishTokens()` credential+pin commit to finish
+    // (or roll back) so a refresh can never mix newly written secrets with an
+    // older OAuth pin.
+    while (credentialCommits.has(id)) {
+      await credentialCommits.get(id)
+    }
+    const epoch = epochOf(id)
+    const retry = retryOf(id)
+    const isOauth = entryFor(id)?.auth.kind === 'oauth'
+    // Evaluate caller-specific staleness before joining or starting the single-flight job
+    // so a stale 401 from an earlier sign-in or pre-retry mount never poisons a concurrent request.
+    if (sent && (sent.epoch !== epoch || (sent.retry !== undefined && sent.retry !== retry))) return false
+    if (sent && isOauth) {
+      const currentAuth = credentialOf(id)?.Authorization
+      if (sent.headers?.Authorization !== currentAuth) {
+        // Another concurrent request already refreshed the token (or the user
+        // replaced it in Secrets): let the gateway retry once with the newer
+        // credential instead of failing with -32001.
+        return currentAuth !== undefined && !refreshBlocked(id)
+      }
+    }
+    if (refreshes.has(id)) {
+      const ok = await refreshes.get(id)
+      if (ok) return true
+      if (sent && isOauth && epochOf(id) === epoch && retryOf(id) === retry) {
+        const currentAuth = credentialOf(id)?.Authorization
+        if (currentAuth !== undefined && sent.headers?.Authorization !== currentAuth && !refreshBlocked(id)) return true
+      }
+      return false
+    }
     const job = (async () => {
-      const readOnly = rt.readOnly()
-      if (readOnly !== undefined) {
-        await rt.loadSecrets()
-        return false
-      }
-      // Wait for any in-flight `finishTokens()` credential+pin commit to finish
-      // (or roll back) so a refresh can never mix newly written secrets with an
-      // older OAuth pin.
-      while (credentialCommits.has(id)) {
-        await credentialCommits.get(id)
-      }
       const saved = state.connectors?.[id]
-      const epoch = epochOf(id)
-      const retry = retryOf(id)
-      const isOauth = entryFor(id)?.auth.kind === 'oauth'
-      // A late 401 from a previous sign-in or pre-retry request cannot mutate its replacement.
-      if (sent && (sent.epoch !== epoch || (sent.retry !== undefined && sent.retry !== retry))) return false
       const digest = isOauth ? credentialDigest(id) : undefined
       const terminalFields = () => (isOauth
         ? { refreshBlockedEpoch: epoch, refreshBlockedRetry: retry, digest }
@@ -1221,15 +1242,6 @@ export function install(rt) {
       if (taintedCredentials.has(id) || saved?.credentialsTainted === true) {
         statuses.set(id, { state: 'needs-sign-in', error: reason(oauth.lockError()), owner: 'refresh', ...terminalFields() })
         return false
-      }
-      if (sent && isOauth) {
-        const currentAuth = credentialOf(id)?.Authorization
-        if (sent.headers?.Authorization !== currentAuth) {
-          // Another concurrent request already refreshed the token (or the user
-          // replaced it in Secrets): let the gateway retry once with the newer
-          // credential instead of failing with -32001.
-          return currentAuth !== undefined && !refreshBlocked(id)
-        }
       }
       if (isOauth && refreshBlocked(id, { direct: sent === undefined })) return false
       const refresh = rt.secretValue(refreshSecretOf(id))
@@ -2149,6 +2161,6 @@ export function install(rt) {
       return prefixes
     },
     connectorSettleRequests: settleRequests,
-    connectorsInternals: { mounts, statuses, pendings, gateways, refreshConnector, upstreamOf, configFor, sync },
+    connectorsInternals: { mounts, statuses, pendings, gateways, refreshConnector, upstreamOf, gatewayTargetOf, configFor, sync },
   })
 }

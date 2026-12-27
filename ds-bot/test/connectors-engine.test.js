@@ -520,13 +520,25 @@ test('#3819: a second OAuth probe gets sign-in guidance without another upstream
 
   // A late 401 from a request sent before an explicit retry must not re-arm
   // needs-sign-in and suppress the retry mount's fresh upstream probe.
-  const sentBeforeRetry = rt.connectorsInternals.upstreamOf('srv')
+  const sentBeforeRetry = rt.connectorsInternals.gatewayTargetOf('srv')
+  assert.equal(typeof sentBeforeRetry.epoch, 'number')
+  assert.equal(typeof sentBeforeRetry.retry, 'number')
   await rt.connectorEndpoint('connector-retry', { id: 'srv' })
+  assert.equal(rt.connectorsInternals.gatewayTargetOf('srv').epoch, sentBeforeRetry.epoch, 'retry keeps epoch unchanged so retry generation guard is exercised')
+  assert.notEqual(rt.connectorsInternals.gatewayTargetOf('srv').retry, sentBeforeRetry.retry)
   assert.equal(await refreshConnector('srv', sentBeforeRetry), false)
   assert.equal(statuses.has('srv'), false, 'stale pre-retry 401 must not re-arm needs-sign-in')
   assert.equal(warnings, 2)
   assert.equal((await probe(30)).error.code, -32001)
   assert.equal(hits, 3, 'retry mount still probes upstream after a late pre-retry 401')
+  assert.equal(warnings, 3)
+
+  // Adding or retrying another connector (sync(true)) must not clear srv's needs-sign-in suppression or remount it.
+  await rt.connectorEndpoint('connector-add', { name: 'Peer', url: `${url}/peer` })
+  await rt.connectorEndpoint('connector-retry', { id: 'peer' })
+  assert.equal(statuses.get('srv')?.state, 'needs-sign-in')
+  assert.equal((await probe(31)).error.code, -32001)
+  assert.equal(hits, 3, 'unrelated connector sync(true) must not clear srv suppression or hit upstream')
   assert.equal(warnings, 3)
 
   await setToken('renewed')
@@ -621,20 +633,34 @@ test('#3819: invalid_grant and missing OAuth metadata arm credential-scoped 401 
   assert.equal(await refreshConnector('revoked'), false)
   assert.equal(tokenGrants, 1, 'direct refreshConnector stays suppressed for the same revoked grant')
 
-  // Explicit retry unblocks and a stale pre-retry snapshot cannot re-arm.
-  const sentBeforeRetry = rt.connectorsInternals.upstreamOf('revoked')
+  // Explicit retry unblocks and a stale pre-retry snapshot (same epoch, older retry) cannot re-arm.
+  const sentBeforeRetry = rt.connectorsInternals.gatewayTargetOf('revoked')
+  assert.equal(typeof sentBeforeRetry.epoch, 'number')
+  assert.equal(typeof sentBeforeRetry.retry, 'number')
   await rt.connectorEndpoint('connector-retry', { id: 'revoked' })
-  assert.equal(await refreshConnector('revoked', sentBeforeRetry), false)
-  assert.equal(statuses.has('revoked'), false)
+  assert.equal(rt.connectorsInternals.gatewayTargetOf('revoked').epoch, sentBeforeRetry.epoch)
+  assert.notEqual(rt.connectorsInternals.gatewayTargetOf('revoked').retry, sentBeforeRetry.retry)
+  // Concurrent stale pre-retry 401 arriving ahead of a current 401 must not poison the current refresh.
+  const currentSent = rt.connectorsInternals.gatewayTargetOf('revoked')
+  const [staleOk, currentOk] = await Promise.all([
+    refreshConnector('revoked', sentBeforeRetry),
+    refreshConnector('revoked', currentSent),
+  ])
+  assert.equal(staleOk, false)
+  assert.equal(currentOk, false)
+  assert.equal(tokenGrants, 2, 'stale 401 must not block concurrent current 401 from attempting refresh')
+  assert.equal(statuses.get('revoked')?.state, 'needs-sign-in')
+
+  await rt.connectorEndpoint('connector-retry', { id: 'revoked' })
   assert.equal((await probe('revoked', 3)).error.code, -32001)
   assert.equal(hits, 2)
-  assert.equal(tokenGrants, 2)
+  assert.equal(tokenGrants, 3)
 
   // Replacing the refresh token secret invalidates the invalid_grant suppression and lets refresh succeed.
   refreshResult = 'ok'
   await rt.secretEndpoint('secret-set', { name: 'CONNECTOR_REVOKED_REFRESH', value: 'valid-rt', scope: [] })
   assert.deepEqual((await probe('revoked', 9)).result, { ok: true })
-  assert.equal(tokenGrants, 3)
+  assert.equal(tokenGrants, 4)
   assert.equal(hits, 4)
 
   // 2. Missing saved.oauth metadata (even when a refresh secret exists) also suppresses repeated 401s.
@@ -833,7 +859,9 @@ test('#3819: the missing refresh warning is scoped to the current OAuth credenti
   assert.equal(warnings, 1)
 
   // A late 401 from the old mount must not invalidate a fresh sign-in.
-  const sent = rt.connectorsInternals.upstreamOf('notion')
+  const sent = rt.connectorsInternals.gatewayTargetOf('notion')
+  assert.equal(typeof sent.epoch, 'number')
+  assert.equal(typeof sent.retry, 'number')
   const real = globalThis.fetch
   globalThis.fetch = async url => {
     const href = String(url?.url ?? url)
