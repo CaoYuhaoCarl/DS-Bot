@@ -779,7 +779,7 @@ test('learning transparently falls back on auxiliary error, unparseable reply, o
 // ---------------------------------------------------------------------------
 // Remediation regression tests (security, validation, window budgets, fallbacks)
 
-test('learning fails closed on Private Bot and legacy untagged declined skills in team history while allowing same-provider auxiliary', async (t) => {
+test('learning isolates Private Bot declined skills from non-private prompts and fails closed on legacy untagged declines while allowing same-provider auxiliary', async (t) => {
   const history = {
     [PRIV_EXPLICIT_ID]: [...DEFAULT_CHAT],
     b2: [...DEFAULT_CHAT],
@@ -794,17 +794,17 @@ test('learning fails closed on Private Bot and legacy untagged declined skills i
   const replies = [
     // 1. Private Bot proposes a skill on its own provider (refusing cross-provider openai/gpt-mini)
     privateSkillProposal,
-    // 2. Public Bot b2 (model: deepseek/v4) reviews skills with Private Bot's declined skill in history and cross-provider openai/gpt-mini -> MUST refuse cross-provider and stay on deepseek/v4!
-    JSON.stringify({ action: 'none', reason: 'already declined' }),
-    // 3. Public Bot b2 with same-provider auxiliaryModel deepseek/flash -> ALLOWED on deepseek/flash!
-    JSON.stringify({ action: 'none', reason: 'same provider allowed' }),
+    // 2. Public Bot b2 reviews skills: Private Bot's declined skill is EXCLUDED from b2's prompt, so b2 safely uses openai/gpt-mini without leaking or tainting!
+    JSON.stringify({ action: 'none', reason: 'clean public review' }),
+    // 3. Originating Private Bot itself still sees its own declined skill on same-provider deepseek/flash (never cross-provider)!
+    JSON.stringify({ action: 'none', reason: 'private bot saw own decline on same provider' }),
   ]
   const env = start({ replies, history })
   t.after(() => env.stop())
   await env.call('state')
   assert.equal((await env.call('set-prefs', { auxiliaryModel: 'openai/gpt-mini' })).ok, true)
 
-  // Step 1: Private Bot creates a skill proposal, then user declines it -> enters team-wide declined history.
+  // Step 1: Private Bot creates a skill proposal, then user declines it -> persisted with private:true.
   await finishTurn(env.ctx, PRIV_EXPLICIT_ID)
   assert.equal(await env.rt.learningRun(), 1)
   const privProp = Object.values(env.learningState().proposals)[0]
@@ -813,24 +813,25 @@ test('learning fails closed on Private Bot and legacy untagged declined skills i
   assert.equal(env.learningState().declined[0].botId, PRIV_EXPLICIT_ID)
   assert.equal(env.learningState().declined[0].private, true)
 
-  // Step 2: Public Bot b2 runs reviewSkill (prompt includes the declined Private Bot skill).
-  // Must NOT send to cross-provider openai/gpt-mini — must fall back to primary deepseek/v4!
+  // Step 2: Public Bot b2 runs reviewSkill — Private Bot's declined skill MUST be excluded from b2's prompt,
+  // preventing private details from reaching b2 or any cross-provider auxiliary model!
   await finishTurn(env.ctx, 'b2')
   await env.rt.learningRun()
-  assert.equal(routeOf(env.requests[1]), 'deepseek/v4', 'public Bot reviewSkill with Private Bot declined history must refuse cross-provider auxiliaryModel')
-  assert.match(promptOf(env.requests[1]), /vault-secret-flow/)
+  assert.doesNotMatch(promptOf(env.requests[1]), /vault-secret-flow/, 'Private Bot declined skill must NOT appear in a Public Bot prompt')
+  assert.equal(routeOf(env.requests[1]), 'openai/gpt-mini', 'Public Bot without private prompt content keeps cross-provider auxiliaryModel')
 
-  // Step 3: Same-provider auxiliary (deepseek/flash) IS allowed!
+  // Step 3: Originating Private Bot itself still sees its own declined skill and CAN use same-provider auxiliary (deepseek/flash)!
   assert.equal((await env.call('set-prefs', { auxiliaryModel: 'deepseek/flash' })).ok, true)
-  history.b2.push(
-    { event: { seq: 12, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Always verify release notes before tagging.' }] } } },
+  history[PRIV_EXPLICIT_ID].push(
+    { event: { seq: 12, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Always verify private audit logs before archiving.' }] } } },
     { event: { seq: 13, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Understood.' }] } } } },
   )
-  await finishTurn(env.ctx, 'b2')
+  await finishTurn(env.ctx, PRIV_EXPLICIT_ID)
   await env.rt.learningRun()
-  assert.equal(routeOf(env.requests[2]), 'deepseek/flash', 'same-provider auxiliaryModel must still be allowed when private declines exist')
+  assert.equal(routeOf(env.requests[2]), 'deepseek/flash', 'same-provider auxiliaryModel must still be allowed for Private Bot')
+  assert.match(promptOf(env.requests[2]), /vault-secret-flow/, 'originating Private Bot still sees its own declined skill')
 
-  // Step 4: Legacy persisted declined entry lacking botId/private must ALSO fail closed against cross-provider auxiliary!
+  // Step 4: Legacy persisted declined entry lacking botId/private stays visible and fails closed against cross-provider auxiliary!
   const legacyEnv = start({
     replies: [JSON.stringify({ action: 'none', reason: 'legacy safe' })],
     learningSeed: {
@@ -1439,12 +1440,12 @@ test('declined proposals preserve private:true origin across Private-to-public t
   await finishTurn(envToggle.ctx, 'b2')
   await envToggle.rt.learningRun()
   assert.equal(envToggle.requests.length, 2)
-  assert.match(promptOf(envToggle.requests[1]), /pre-toggle-private-skill/)
-  assert.equal(
-    routeOf(envToggle.requests[1]),
-    'deepseek/v4',
-    'public Bot reviewSkill with declined pre-toggle Private proposal must refuse cross-provider auxiliaryModel',
+  assert.doesNotMatch(
+    promptOf(envToggle.requests[1]),
+    /pre-toggle-private-skill/,
+    'public Bot reviewSkill must exclude pre-toggle private:true declined skills completely',
   )
+  assert.equal(routeOf(envToggle.requests[1]), 'openai/gpt-mini')
 
   // Case B: Non-private Bot derives a skill proposal while carrying `private: true` queuedAgentsLines ->
   // user declines -> decline MUST keep `private: true` so later public Bot reviews refuse cross-provider auxiliaryModel!
@@ -1517,13 +1518,14 @@ test('declined proposals preserve private:true origin across Private-to-public t
 
   await finishTurn(envCarry.ctx, 'm1')
   await envCarry.rt.learningRun()
-  const m1SkillReq = envCarry.requests.find(req => /private-carry-derived-skill/.test(promptOf(req)))
-  assert.ok(m1SkillReq, 'm1 skill review prompt must include declined private-carry-derived-skill')
-  assert.equal(
-    routeOf(m1SkillReq),
-    'deepseek/v4',
-    'public Bot m1 must refuse cross-provider auxiliaryModel when declined skill originated from private:true carry',
+  const m1SkillReq = envCarry.requests.at(-1)
+  assert.ok(m1SkillReq)
+  assert.doesNotMatch(
+    promptOf(m1SkillReq),
+    /private-carry-derived-skill/,
+    'public Bot m1 must exclude declined private:true carry-derived skills completely',
   )
+  assert.equal(routeOf(m1SkillReq), 'openai/gpt-mini')
 })
 
 test('resolveWindow with small knownWindow and undeclared defaultMaxTokens still reserves outputCap instead of 0', async (t) => {
@@ -1666,7 +1668,12 @@ test('learning declined history does not permanently taint public proposals or b
 
   await finishTurn(envLifecycle.ctx, 'm1')
   await envLifecycle.rt.learningRun()
-  assert.equal(routeOf(envLifecycle.requests[3]), 'deepseek/v4', 'toggling a Bot to private:true must fail closed for its earlier declines too')
+  assert.doesNotMatch(
+    promptOf(envLifecycle.requests[3]),
+    /public-skill-two/,
+    'toggling b2 to private:true must exclude its earlier declines from other Public Bots',
+  )
+  assert.equal(routeOf(envLifecycle.requests[3]), 'openai/gpt-mini')
 })
 
 test('learning reviewSkill and reviewAgents omit Bot instructions on cross-provider auxiliaryModel and restore them on fallback', async (t) => {
@@ -1860,8 +1867,8 @@ test('memory-tidy shrinks fallback selection back to default keeperBudget when k
   assert.doesNotMatch(promptOf(env.requests[0]), /other entries are not included in this pass/)
   assert.match(promptOf(env.requests[1]), /other entries are not included in this pass/, 'fallback to undeclared-window keeper must shrink back to TIDY_CHARS_DEFAULT')
 
-  // Even when 24k reselection drops below minEntries (e.g. 4 large entries totaling ~30 KiB with minEntries=4),
-  // fallback to an undeclared keeper must STILL shrink to <= 24k instead of sending all 30 KiB!
+  // When 24k reselection drops below minEntries (e.g. 4 large entries totaling ~26 KiB with minEntries=4),
+  // fallback to an undeclared keeper must abort cleanly instead of exceeding 24k OR running below minEntries!
   const smallCountHome = mkdtempSync(join(tmpdir(), 'ds-bot-aux-tidy-shrink-min-'))
   const largeLines = [
     '# Memory',
@@ -1883,7 +1890,6 @@ test('memory-tidy shrinks fallback selection back to default keeperBudget when k
     ),
     replies: [
       new Error('503 large auxiliary unavailable'),
-      JSON.stringify({ changes: [] }),
     ],
   })
   t.after(() => envMin.stop())
@@ -1891,9 +1897,8 @@ test('memory-tidy shrinks fallback selection back to default keeperBudget when k
   assert.equal((await envMin.call('set-prefs', { auxiliaryModel: 'openai/gpt-mini' })).ok, true)
 
   await envMin.rt.tidyMemoryNow('bot:b2')
-  assert.deepEqual(envMin.requests.map(routeOf), ['openai/gpt-mini', 'deepseek/v4'])
+  assert.deepEqual(envMin.requests.map(routeOf), ['openai/gpt-mini'], 'fallback must abort cleanly when 24k reselection drops below minEntries')
   assert.doesNotMatch(promptOf(envMin.requests[0]), /other entries are not included in this pass/)
-  assert.match(promptOf(envMin.requests[1]), /other entries are not included in this pass/, 'fallback must still shrink to 24k even when reselected count < minEntries')
 })
 
 test('resolveShotRoute keeps authorizedProvider consistent when bot.model is unset and desiredModel differs from defaultModel', async (t) => {
@@ -1986,6 +1991,72 @@ test('resolveWindow keeps tighter gateway defaultInputCeiling even when limitWin
     { message: 'This model\'s maximum context length is 64000 tokens. However, you requested 70000 tokens (22000 in the messages, 48000 in the completion).' },
   )
   assert.equal(await envExplained.rt.usableWindowFor(envExplained.rt.botOf('b2'), { includeAuxiliary: true }), 47_616)
+
+  // Case D: limitWindow=64,000 <= declaredMaxTokens=65,536 with defaultInputCeiling=16,000 ->
+  // limitWindow - declaredMaxTokens is negative so explainedByDeclaredReserve MUST be false and keep 16,000!
+  const envNegativeDiff = start({
+    modelInfo: (provider, model) => (
+      provider === 'openai' && model === 'gpt-mini'
+        ? { context: { contextWindow: 128_000 }, defaultMaxTokens: 65_536 }
+        : { context: { contextWindow: 128_000 }, defaultMaxTokens: 64_000 }
+    ),
+  })
+  t.after(() => envNegativeDiff.stop())
+  await envNegativeDiff.call('state')
+  assert.equal((await envNegativeDiff.call('set-prefs', { auxiliaryModel: 'openai/gpt-mini' })).ok, true)
+  envNegativeDiff.rt.contextRuntime.learnWindowCeiling(
+    { provider: 'openai', model: 'gpt-mini' },
+    { message: 'This model\'s maximum context length is 64000 tokens. However, you requested 65000 tokens (17000 in the messages, 48000 in the completion).' },
+  )
+  assert.equal(await envNegativeDiff.rt.usableWindowFor(envNegativeDiff.rt.botOf('b2'), { includeAuxiliary: true }), 16_000)
+})
+
+test('unconfigured Private Bot allows same-provider auxiliary matching runtime default while failing closed cross-provider, and fitsAuxiliaryWindow measures crossProviderText', async (t) => {
+  // 1. Unconfigured Private Bot (no bot.model / appliedModel, runtime default = deepseek/v4)
+  //    refuses cross-provider openai/gpt-mini and allows same-provider deepseek/flash!
+  const privHome = mkdtempSync(join(tmpdir(), 'ds-bot-aux-unconf-priv-'))
+  seedMemoryFile(join(privHome, 'memory', 'bots', PRIV_INHERITED_ID), 'MEMORY.md', makeMemoryLines('up', 5))
+  const envPriv = start({
+    home: privHome,
+    replies: [
+      JSON.stringify({ changes: [] }),
+      JSON.stringify({ changes: [] }),
+    ],
+  })
+  t.after(() => envPriv.stop())
+  await envPriv.call('state')
+
+  assert.equal((await envPriv.call('set-prefs', { auxiliaryModel: 'openai/gpt-mini' })).ok, true)
+  await envPriv.rt.tidyMemoryNow(`bot:${PRIV_INHERITED_ID}`)
+  assert.equal(routeOf(envPriv.requests[0]), 'deepseek/v4', 'unconfigured Private Bot must refuse cross-provider auxiliary')
+
+  assert.equal((await envPriv.call('set-prefs', { auxiliaryModel: 'deepseek/flash' })).ok, true)
+  rmSync(join(privHome, 'memory', 'bots', PRIV_INHERITED_ID, 'tidied.json'))
+  await envPriv.rt.tidyMemoryNow(`bot:${PRIV_INHERITED_ID}`)
+  assert.equal(routeOf(envPriv.requests[1]), 'deepseek/flash', 'unconfigured Private Bot should use same-provider auxiliary matching runtime default')
+
+  // 2. fitsAuxiliaryWindow measures stripped crossProviderText on cross-provider learning reviews!
+  const seed = makeTeam()
+  // Long CJK instructions (~1,800 tokens) push full prompt over 85% of 2,616 (2,223 tokens),
+  // while crossProviderText omitting instructions stays well below 2,223 tokens!
+  seed.bots.b2.instructions = `规则：${'规'.repeat(1900)}`
+  const envFit = start({
+    seed,
+    replies: [JSON.stringify({ action: 'none', reason: 'fits after stripping instructions' })],
+    history: { b2: [...DEFAULT_CHAT] },
+    modelInfo: (provider, model) => (
+      provider === 'openai' && model === 'gpt-mini'
+        ? { context: { contextWindow: 19_000 }, defaultMaxTokens: 16_384 }
+        : { context: { contextWindow: 128_000 }, defaultMaxTokens: 64_000 }
+    ),
+  })
+  t.after(() => envFit.stop())
+  await envFit.call('state')
+  assert.equal((await envFit.call('set-prefs', { auxiliaryModel: 'openai/gpt-mini' })).ok, true)
+  await finishTurn(envFit.ctx, 'b2')
+  await envFit.rt.learningRun()
+  assert.equal(routeOf(envFit.requests[0]), 'openai/gpt-mini', 'fitsAuxiliaryWindow must measure crossProviderText on cross-provider auxiliary')
+  assert.doesNotMatch(promptOf(envFit.requests[0]), /规则：规/)
 })
 
 test('learning fails closed on prompt-level cross-provider routing for legacy unproven botId records without tainting public proposals', async (t) => {

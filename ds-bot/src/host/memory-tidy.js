@@ -317,6 +317,7 @@ export function installTidy(rt, memory) {
     let useAuxiliary = !expiredOnly && shot === auxiliaryShot
     let { selected, omitted } = selectTidyEntries(open, auxBudget, priorSkipKeys)
     let keeperSelection
+    let abortFallbackBelowMin = false
     if (auxiliaryTrimmed && selected.length < minEntries && open.length >= minEntries) {
       const reselected = selectTidyEntries(open, keeperBudget, priorSkipKeys)
       selected = reselected.selected
@@ -329,8 +330,9 @@ export function installTidy(rt, memory) {
       }
     } else if (auxiliaryExpandedBeyondDefault && selected.length >= minEntries) {
       const reselected = selectTidyEntries(open, keeperBudget, priorSkipKeys)
-      if (reselected.selected.length !== selected.length && reselected.selected.length > 0) {
-        keeperSelection = reselected
+      if (reselected.selected.length !== selected.length) {
+        if (reselected.selected.length >= minEntries) keeperSelection = reselected
+        else abortFallbackBelowMin = true
       }
     }
     let profileAudited = false
@@ -391,10 +393,10 @@ export function installTidy(rt, memory) {
       const mask = job.scope.kind === 'group' ? memory.groupMemoryMask(job.scope.roomId) : undefined
       const maskedRequest = mask?.(request) ?? request
       const maskedCrossProvider = crossProviderRequest === undefined ? undefined : (mask?.(crossProviderRequest) ?? crossProviderRequest)
-      const buildFallbackOptions = ({ fallbackSelection, includeProfile, isProfileChanged, primaryText, primaryCrossProviderText }) => {
+      const buildFallbackOptions = ({ fallbackSelection, abortBelowMin = false, includeProfile, isProfileChanged, primaryText, primaryCrossProviderText }) => {
         const needsReselect = fallbackSelection !== undefined
         const isGroup = job.scope.kind === 'group'
-        if (!needsReselect && !isGroup) return {}
+        if (!needsReselect && !isGroup && !abortBelowMin) return {}
         const hasFallbackCross = includeProfile && (role !== undefined || instructions !== undefined)
         // Pre-redact reselected group prompts eagerly BEFORE the auxiliary call starts,
         // matching startSummary/memoryAsk's pre-redaction invariant so mid-flight group
@@ -466,6 +468,9 @@ export function installTidy(rt, memory) {
             },
           } : {}),
           fallbackText: async ({ afterAuxiliary } = {}) => {
+            if (abortBelowMin) {
+              throw Object.assign(new Error('Keeper default budget holds fewer than minimum tidy entries.'), { code: 'MEMORY_FALLBACK_BELOW_MIN' })
+            }
             if (isGroup && afterAuxiliary) {
               await rt.loadSecrets?.()
               if (rt.groupVaultUnavailable?.()) throw new Error('Group secret vault locked during memory tidy.')
@@ -497,6 +502,7 @@ export function installTidy(rt, memory) {
           onFallback: () => { crossProviderUsed = false },
           ...buildFallbackOptions({
             fallbackSelection: keeperSelection,
+            abortBelowMin: abortFallbackBelowMin,
             includeProfile: true,
             isProfileChanged: profileChanged,
             primaryText: maskedRequest,
@@ -512,7 +518,7 @@ export function installTidy(rt, memory) {
       try {
         reply = await runShot(job.keeper, tidySystem({ who: job.who, max, scopeKind: job.scope.kind, profileChanged }), maskedRequest, { sessionId: job.scope.kind === 'bot' ? rt.chatOf(job.keeper.id) : job.scope.kind === 'group' ? job.scope.roomId : rt.chatOf(job.keeper.id), kind: 'memory', cacheKey: tidyCacheKey }, shotOptions)
       } catch (error) {
-        if (error?.code === 'MEMORY_GROUP_DELETED') return
+        if (error?.code === 'MEMORY_GROUP_DELETED' || error?.code === 'MEMORY_FALLBACK_BELOW_MIN') return
         if (error?.code === 'MEMORY_CROSS_PROVIDER_SKIPPED') {
           skippedCrossProvider = true
           crossProviderUsed = true

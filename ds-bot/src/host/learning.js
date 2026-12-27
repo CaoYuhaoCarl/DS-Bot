@@ -756,9 +756,20 @@ export function install(rt) {
     if (liveBot === undefined) return false
     return liveBot.private !== true && rt.isPrivate?.(botId) !== true
   }
+  const isExplicitPrivateDecline = entry => (
+    entry?.private === true || isPrivateOrArchivedPrivate(entry?.botId)
+  )
+  // Private-origin declines stay isolated to their originating Private Bot while it is
+  // Private; non-private Bots (and other Private Bots) never receive explicitly-private
+  // declines in their prompts, preventing both cross-provider leakage and proposal taint.
+  // Legacy declines without explicit `private: true/false` remain visible and fail closed
+  // on cross-provider routing via `isDeclinePrivacyRestricted`.
+  const canSeeDecline = (botId, entry) => (
+    !isExplicitPrivateDecline(entry)
+    || (isPrivateOrArchivedPrivate(botId) && entry?.botId === botId)
+  )
   const isDeclinePrivacyRestricted = entry => (
-    entry?.private === true
-    || isPrivateOrArchivedPrivate(entry?.botId)
+    isExplicitPrivateDecline(entry)
     || (entry?.private !== false && !isProvenNonPrivateBotId(entry?.botId))
   )
   // Fail closed on prompt-level cross-provider routing for legacy/deleted-Bot records
@@ -831,8 +842,9 @@ export function install(rt) {
     savedItems: state.capabilities?.items,
   }, name, botId)
 
-  const fitsAuxiliaryWindow = async (bot, system, text, { privacyRestricted = false } = {}) => {
-    if (!splitRef(state.prefs?.auxiliaryModel)?.model) return true
+  const fitsAuxiliaryWindow = async (bot, system, text, { privacyRestricted = false, crossProviderText } = {}) => {
+    const auxRef = splitRef(state.prefs?.auxiliaryModel)
+    if (!auxRef?.model) return true
     if (typeof rt.usableWindowFor !== 'function') return true
     const withAux = await rt.usableWindowFor(bot, { includeAuxiliary: true, privacyRestricted, maxOutputTokens: SUMMARY_MAX_TOKENS }).catch(() => undefined)
     if (withAux === undefined) return true
@@ -840,14 +852,21 @@ export function install(rt) {
     // Only bypass the auxiliary model when it actually narrows the usable window below
     // the Bot's own window (or below the default when own window is undeclared).
     if (ownOnly !== undefined && withAux >= ownOnly) return true
-    const estimatedTokens = estimateTokens(system) + estimateTokens(text)
+    const ownProvider = (splitRef(bot?.model) ?? splitRef(bot?.appliedModel))?.provider
+    const measuredText = crossProviderText !== undefined && ownProvider !== undefined && ownProvider !== auxRef.provider
+      ? crossProviderText
+      : text
+    const estimatedTokens = estimateTokens(system) + estimateTokens(measuredText)
     return estimatedTokens <= Math.floor(withAux * 0.85)
   }
 
   const learningShot = async (bot, system, text, tag, options = {}) => {
     options.signal?.throwIfAborted?.()
     if (typeof rt.auxiliaryShot !== 'function') return rt.botShot(bot, system, text, tag, options)
-    const fits = await fitsAuxiliaryWindow(bot, system, text, { privacyRestricted: options.privacyRestricted === true })
+    const fits = await fitsAuxiliaryWindow(bot, system, text, {
+      privacyRestricted: options.privacyRestricted === true,
+      crossProviderText: options.crossProviderText,
+    })
     options.signal?.throwIfAborted?.()
     if (!fits) {
       const { validate: _validate, privacyRestricted: _privacyRestricted, taskLabel: _taskLabel, ...botOpts } = options
@@ -876,7 +895,7 @@ export function install(rt) {
     const updatable = learned.filter(editable)
     const retireable = learned.filter(name => !updatable.includes(name) && !packInherited(name))
     const library = Object.values(skills).filter(item => !updatable.includes(item.name)).map(item => ({ name: item.name, description: item.description }))
-    const declinedSkills = data().declined.filter(entry => entry.kind !== 'agents')
+    const declinedSkills = data().declined.filter(entry => entry.kind !== 'agents' && canSeeDecline(bot.id, entry))
     const skillRequestArgs = {
       bot,
       lines: records.map(item => item.text),
@@ -981,7 +1000,7 @@ export function install(rt) {
     }
     const language = records.length > 0 ? writtenIn(ownerBodies(records), rt.uiLanguage?.()) : rt.uiLanguage?.()
     const enforceTrim = trimOnly || (current !== undefined && current.length >= settings.agentsTrimThreshold)
-    const declinedAgents = data().declined.filter(entry => entry.kind === 'agents' && entry.folder === folder)
+    const declinedAgents = data().declined.filter(entry => entry.kind === 'agents' && entry.folder === folder && canSeeDecline(bot.id, entry))
     const agentsRequestArgs = { folder, current, lines: records.map(item => item.text), declined: declinedAgents, language, trimOnly: enforceTrim, trimThreshold: settings.agentsTrimThreshold, staleDays: settings.agentsHygieneStaleDays, hygiene, instructions }
     const request = agentsRequest(agentsRequestArgs)
     const crossProviderText = Array.isArray(instructions) && instructions.length > 0

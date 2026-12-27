@@ -978,6 +978,7 @@ export function install(rt) {
         && entry.defaultInputCeiling !== undefined
         && observedDeclaredMaxTokens !== undefined
         && observedDeclaredMaxTokens !== null
+        && entry.limitWindow > observedDeclaredMaxTokens
         && (entry.defaultReserve !== undefined
           ? entry.defaultReserve <= observedDeclaredMaxTokens
             && entry.defaultInputCeiling >= entry.limitWindow - observedDeclaredMaxTokens

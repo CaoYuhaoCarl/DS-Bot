@@ -3437,7 +3437,7 @@ export function install(rt) {
     return false
   }
 
-  const auxiliaryModelRoute = (bot, { roomId, privacyRestricted: forcePrivacyRestricted = false } = {}) => {
+  const auxiliaryModelRoute = (bot, { roomId, privacyRestricted: forcePrivacyRestricted = false, deferUnknownOwnProvider = false } = {}) => {
     const route = splitRef(state.prefs.auxiliaryModel)
     if (!route?.model || rt.isLocalAgentRoute?.(route.provider) === true) return undefined
     const privacyRestricted = forcePrivacyRestricted === true || isPrivacyRestrictedAuxiliary(bot, roomId)
@@ -3448,21 +3448,25 @@ export function install(rt) {
     // Use only the Bot's own configured/applied model here (not `state.prefs.defaultBotModel`,
     // which only initializes new Bots at create time while `desiredModel(bot)` / `resolveShotRoute`
     // fall back to `rt.defaultModel()` when `bot.model` is unset).
-    const ownRef = splitRef(bot.model ?? bot.appliedModel)
+    const ownRef = splitRef(bot.model) ?? splitRef(bot.appliedModel)
     const ownProvider = ownRef?.provider
     // Local-agent Bots always stay on their own CLI (avoiding duplicate CLI retries
     // and mismatched summary failure cache keys).
     if (ownProvider !== undefined && rt.isLocalAgentRoute?.(ownProvider) === true) return undefined
     // Fail closed for Private Bots and mixed-privacy groups: never route to a
-    // cross-provider or unknown-provider auxiliary model.
-    if (privacyRestricted && ownProvider !== route.provider) return undefined
+    // cross-provider or unknown-provider auxiliary model. Async callers (`resolveAuxiliaryRoute`)
+    // may defer missing `ownProvider` to `resolveShotRoute(bot)` so an unconfigured Private
+    // Bot can still use a same-provider auxiliary matching its resolved runtime default.
+    if (privacyRestricted && ownProvider !== route.provider && !(deferUnknownOwnProvider && ownProvider === undefined)) {
+      return undefined
+    }
     // Avoid duplicate retries when auxiliaryModel equals the Bot's own model.
     if (ownRef !== undefined && ownRef.provider === route.provider && ownRef.model === route.model) return undefined
     return route
   }
 
   const resolveAuxiliaryRoute = async (bot, { roomId, forbidCrossProvider = false, privacyRestricted = false } = {}) => {
-    const auxRoute = auxiliaryModelRoute(bot, { roomId, privacyRestricted })
+    const auxRoute = auxiliaryModelRoute(bot, { roomId, privacyRestricted, deferUnknownOwnProvider: true })
     if (auxRoute === undefined) return undefined
     if (bot === undefined) return forbidCrossProvider ? undefined : auxRoute
     // Compare against the Bot's fully resolved effective route (including catalog
