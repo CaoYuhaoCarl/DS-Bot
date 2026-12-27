@@ -323,5 +323,49 @@ test('renaming a group or Bot retitles live member Sessions without waking hiber
     { sessionId: 'r1', title: 'You, Writer, Coder' },
     { sessionId: 'g3-live', title: 'Coder · You, Writer, Coder' },
   ])
+
+  // Read-only host takeover: a member Session resumed while read-only skips renaming,
+  // then syncs its title when the host takes over write ownership without waking cold peers.
+  const roHome = mkdtempSync(join(tmpdir(), 'ds-bot-takeover-title-'))
+  const roTeam = JSON.parse(JSON.stringify(TEAM))
+  roTeam.rooms.r1 = { ...roTeam.rooms.r1, name: 'Shipped', sessions: { b2: 'g2-resumed', b3: 'g3-cold' } }
+  writeFileSync(join(roHome, 'state.json'), JSON.stringify(roTeam))
+  writeFileSync(join(roHome, 'state.lock'), JSON.stringify({ pid: process.pid, host: 'other', at: Date.now() }))
+  const roTitles = new Map([['g2-resumed', 'Writer · Launch']])
+  const roRenamed = []
+  let roResumeCalls = 0
+  const roLive = new Map([['g2-resumed', { id: 'g2-resumed', session: { id: 'g2-resumed', seq: 1 } }]])
+  const roCtx = fakeContext({
+    services: {
+      agents: {
+        get: id => roLive.get(id),
+        resume: async () => { roResumeCalls += 1; throw new Error('must not wake cold member on takeover') },
+      },
+    },
+  })
+  Object.assign(roCtx, {
+    llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+    sessionController: { resolveAgent: async () => ({ error: { code: 'session/not-found', message: 'cold' } }), selectModel: async () => {} },
+    sessionTitle: {
+      get: session => (roTitles.has(session.id) ? { title: roTitles.get(session.id) } : undefined),
+      rename: async (session, title) => { roTitles.set(session.id, title); roRenamed.push({ sessionId: session.id, title }) },
+    },
+    sessions: { get: id => roLive.get(id)?.session, flush: async () => {} },
+    workspaceRegistry: { archiveSession: async () => {} },
+  })
+  const roRt = createRuntime(roCtx, { home: roHome })
+  t.after(async () => {
+    await roCtx.dispose()
+    rmSync(roHome, { recursive: true, force: true, maxRetries: 5 })
+  })
+  await roRt.load()
+  assert.notEqual(roRt.readOnly(), undefined, 'lock owned by other host starts read-only')
+  await roCtx.emitAsync('agent/created', { agent: roLive.get('g2-resumed') })
+  assert.deepEqual(roRenamed, [], 'read-only host must not rename member Session on resume')
+  rmSync(join(roHome, 'state.lock'), { force: true })
+  await roRt.refresh()
+  assert.equal(roRt.readOnly(), undefined)
+  assert.equal(roResumeCalls, 0)
+  assert.deepEqual(roRenamed, [{ sessionId: 'g2-resumed', title: 'Writer · Shipped' }])
   assert.equal(typeof runtime.retitleRoom, 'function')
 })

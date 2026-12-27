@@ -49,35 +49,48 @@ function writeFileTabs(all, storage) {
 }
 
 // Re-key persisted file tabs stored under legacy group member worker or non-canonical
-// session IDs onto their owning Bot or Room id, keeping canonical entries ahead on collisions.
+// session IDs onto their owning Bot or Room id, keeping canonical entries ahead on collisions
+// and retaining any overflow past FILE_TABS_MAX under its legacy key until capacity opens up.
 function migrateMemberFileTabs(fileTabs, snap) {
   if (!fileTabs || typeof fileTabs !== 'object' || !snap) return fileTabs
   const entries = Object.entries(fileTabs)
   if (entries.length === 0) return fileTabs
-  let changed = false
-  for (const [subject] of entries) {
-    const target = snap.byId?.[subject]?.id ?? snap.roomsById?.[subject]?.id ?? roomOfMemberSession(snap, subject)?.id ?? subject
-    if (target !== subject) { changed = true; break }
-  }
-  if (!changed) return fileTabs
-
   const next = {}
   const legacy = []
   for (const [subject, tabs] of entries) {
     if (!Array.isArray(tabs) || tabs.length === 0) continue
     const target = snap.byId?.[subject]?.id ?? snap.roomsById?.[subject]?.id ?? roomOfMemberSession(snap, subject)?.id ?? subject
     if (target === subject) next[subject] = tabs
-    else legacy.push([target, tabs])
+    else legacy.push([subject, target, tabs])
   }
-  for (const [target, tabs] of legacy) {
-    const base = next[target] ? [...next[target]] : []
+  if (legacy.length === 0) return fileTabs
+
+  let changed = false
+  for (const [subject, target, tabs] of legacy) {
+    const existing = next[target] ?? []
+    const base = [...existing]
+    const remaining = []
     for (const tab of tabs) {
-      if (base.length >= FILE_TABS_MAX) break
-      if (!base.some(known => known.key === tab.key)) base.push(tab)
+      if (base.some(known => known.key === tab.key)) {
+        changed = true
+        continue
+      }
+      if (base.length < FILE_TABS_MAX) {
+        base.push(tab)
+        changed = true
+      } else {
+        remaining.push(tab)
+      }
     }
-    if (base.length > 0) next[target] = base
+    if (base.length > existing.length) next[target] = base
+    if (remaining.length > 0) {
+      next[subject] = remaining
+      if (remaining.length !== tabs.length) changed = true
+    } else {
+      changed = true
+    }
   }
-  return next
+  return changed ? next : fileTabs
 }
 
 export function createTeamStore({
@@ -140,6 +153,14 @@ export function createTeamStore({
     ui.subscribe(() => {
       const next = ui.getSnapshot().fileTabs
       if (next === last) return
+      const snap = roster.getSnapshot()
+      if (snap && ((snap.rooms?.length ?? 0) > 0 || (snap.bots?.length ?? 0) > 0)) {
+        const migrated = migrateMemberFileTabs(next, snap)
+        if (migrated !== next) {
+          ui.set(state => (state.fileTabs === next ? { ...state, fileTabs: migrated } : state))
+          return
+        }
+      }
       last = next
       writeFileTabs(next, storage)
     })

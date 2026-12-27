@@ -1008,6 +1008,35 @@ test('createTeam keeps group member details open across roster refreshes and mig
       mode: 'preview',
     }],
   }))
+  storageMap.set('dsb.workspace.tabs.v1', JSON.stringify({
+    'g-member-a': {
+      tabs: ['preview:/repo/src/a.js'],
+      tab: 'preview:/repo/src/a.js',
+      previews: {
+        'preview:/repo/src/a.js': {
+          id: 'preview:/repo/src/a.js',
+          path: 'src/a.js',
+          line: 12,
+          sessionId: 'g-member-a',
+          botId: 'b1',
+          root: '/repo',
+        },
+      },
+    },
+    'room-1': {
+      tabs: ['preview:/repo/src/room.js'],
+      tab: 'preview:/repo/src/room.js',
+      previews: {
+        'preview:/repo/src/room.js': {
+          id: 'preview:/repo/src/room.js',
+          path: 'src/room.js',
+          sessionId: 'room-1',
+          botId: null,
+          root: '/repo',
+        },
+      },
+    },
+  }))
   sandbox.__testCall = async (endpoint, _payload, signal) => {
     if (endpoint === 'state') {
       return {
@@ -1041,6 +1070,15 @@ test('createTeam keeps group member details open across roster refreshes and mig
     assert.equal(migrated['g-member-a'], undefined)
     assert.equal(migrated['room-1']?.[0]?.displayPath, 'docs/member.md')
     assert.equal(migrated['room-1']?.[0]?.sessionId, 'g-member-a')
+
+    // Legacy desktop workspace preview tabs saved under g-member-a merge non-destructively into room-1.
+    const migratedWs = JSON.parse(storageMap.get('dsb.workspace.tabs.v1'))
+    assert.equal(migratedWs['g-member-a'], undefined)
+    assert.deepEqual(migratedWs['room-1']?.tabs, ['preview:/repo/src/room.js', 'preview:/repo/src/a.js'])
+    assert.equal(migratedWs['room-1']?.tab, 'preview:/repo/src/room.js')
+    assert.equal(migratedWs['room-1']?.previews?.['preview:/repo/src/a.js']?.sessionId, 'g-member-a')
+    assert.equal(migratedWs['room-1']?.previews?.['preview:/repo/src/a.js']?.botId, 'b1')
+    assert.equal(migratedWs['room-1']?.previews?.['preview:/repo/src/a.js']?.root, '/repo')
 
     // Opening details on a hidden group member worker session survives subsequent roster refreshes.
     team.actions.toggleDetails('g-member-a')

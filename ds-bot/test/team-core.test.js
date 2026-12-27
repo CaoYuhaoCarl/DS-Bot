@@ -1808,7 +1808,7 @@ test('createTeamStore migrates persisted group member fileTabs onto room.id on r
     mode,
   })
   // Place legacy member-session entries BEFORE the canonical room key to verify canonical
-  // entries win key collisions and retain priority within FILE_TABS_MAX.
+  // entries win key collisions, retain priority within FILE_TABS_MAX, and never discard overflow.
   const initialTabs = {
     'g-member-a': [
       makeTab('reader', 'docs/shared.md', 'g-member-a', 'source'),
@@ -1816,7 +1816,8 @@ test('createTeamStore migrates persisted group member fileTabs onto room.id on r
     ],
     'g-old-part': [
       makeTab('reader', 'docs/archived.md', 'g-old-part', 'preview'),
-      ...Array.from({ length: FILE_TABS_MAX }, (_, i) => makeTab('reader', `docs/extra-${i}.md`, 'g-old-part', 'preview')),
+      ...Array.from({ length: FILE_TABS_MAX - 2 }, (_, i) => makeTab('reader', `docs/extra-${i}.md`, 'g-old-part', 'preview')),
+      makeTab('reader', 'docs/review.md', 'g-old-part', 'diff'),
     ],
     'room-1': [
       makeTab('reader', 'docs/shared.md', 'g-member-b', 'preview'),
@@ -1847,9 +1848,12 @@ test('createTeamStore migrates persisted group member fileTabs onto room.id on r
 
   const migrated = store.ui.getSnapshot().fileTabs
   assert.equal(migrated['g-member-a'], undefined)
-  assert.equal(migrated['g-old-part'], undefined)
   assert.equal(migrated['bot-1']?.length, 1)
   assert.equal(migrated['room-1']?.length, FILE_TABS_MAX)
+  // Overflow tabs past FILE_TABS_MAX stay persisted under the legacy key instead of being dropped.
+  assert.equal(migrated['g-old-part']?.length, 2)
+  assert.equal(migrated['g-old-part'][1].displayPath, 'docs/review.md')
+  assert.equal(migrated['g-old-part'][1].mode, 'diff')
   // Canonical room-1 entry wins collision on docs/shared.md while member-a and archived entries migrate with their own sessionId intact.
   assert.equal(migrated['room-1'][0].displayPath, 'docs/shared.md')
   assert.equal(migrated['room-1'][0].mode, 'preview')
@@ -1861,10 +1865,10 @@ test('createTeamStore migrates persisted group member fileTabs onto room.id on r
 
   const persisted = JSON.parse(storage.getItem(STORAGE.sideApps))
   assert.equal(persisted['g-member-a'], undefined)
-  assert.equal(persisted['g-old-part'], undefined)
+  assert.equal(persisted['g-old-part']?.length, 2)
   assert.equal(persisted['room-1']?.length, FILE_TABS_MAX)
 
-  // A subsequent roster update with no remaining legacy keys keeps fileTabs referentially stable.
+  // A subsequent roster update while room-1 is still full keeps fileTabs referentially stable.
   store.roster.set(indexRoster({
     revision: 2,
     bots: [{ id: 'bot-1', name: 'Alpha', sessionId: 'bot-1', parts: ['bot-1'] }],
@@ -1878,4 +1882,226 @@ test('createTeamStore migrates persisted group member fileTabs onto room.id on r
     }],
   }))
   assert.equal(store.ui.getSnapshot().fileTabs, migrated)
+
+  // Closing two tabs on room-1 automatically drains the remaining overflow tabs (including diff mode) and removes g-old-part.
+  store.ui.set(state => ({ ...state, fileTabs: { ...state.fileTabs, 'room-1': state.fileTabs['room-1'].slice(2) } }))
+  const drained = store.ui.getSnapshot().fileTabs
+  assert.equal(drained['g-old-part'], undefined)
+  assert.equal(drained['room-1']?.length, FILE_TABS_MAX)
+  assert.equal(drained['room-1'].at(-1).displayPath, 'docs/review.md')
+  assert.equal(drained['room-1'].at(-1).mode, 'diff')
+  assert.equal(drained['room-1'].at(-1).sessionId, 'g-old-part')
+  const persistedAfterDrain = JSON.parse(storage.getItem(STORAGE.sideApps))
+  assert.equal(persistedAfterDrain['g-old-part'], undefined)
+  assert.equal(persistedAfterDrain['room-1']?.length, FILE_TABS_MAX)
+})
+
+test('startComputerBridge syncIdle arms 2s idleTimer only while enabled and needsIdleSample is true', async () => {
+  const storage = makeStorage()
+  const store = createTeamStore({ storage })
+  store.roster.set({
+    ...indexRoster({
+      revision: 1,
+      computer: { enabled: true, bots: { 'bot-a': { level: 'observe' } } },
+      bots: [{ id: 'bot-a', name: 'Alpha', sessionId: 'bot-a', parts: ['bot-a'] }],
+      rooms: [],
+    }),
+    ready: true,
+  })
+  store.computer.set({ leases: [], bots: {} })
+
+  const activeIntervals = new Map()
+  let intervalSeq = 0
+  const origSetInterval = globalThis.setInterval
+  const origClearInterval = globalThis.clearInterval
+  globalThis.setInterval = (fn, ms) => {
+    const id = ++intervalSeq
+    activeIntervals.set(id, { fn, ms })
+    return id
+  }
+  globalThis.clearInterval = (id) => {
+    activeIntervals.delete(id)
+  }
+
+  const rpcCalls = []
+  let idleReads = 0
+  const stopComputer = startComputerBridge({
+    call: async (name, body) => {
+      rpcCalls.push([name, body])
+      return {}
+    },
+    store,
+    appComputer: {
+      idleSeconds: async () => { idleReads += 1; return 7 },
+    },
+  })
+
+  try {
+    // Computer enabled, but no bot has foreground/full control or user-idle wait -> 0 intervals and 0 samples!
+    assert.equal(activeIntervals.size, 0, 'no 2s idleTimer when needsIdleSample is false')
+    assert.equal(idleReads, 0)
+
+    // Computer store transitions bot-a into waitingFor: 'user-idle' -> arms 2s timer AND pushes immediately.
+    store.computer.set({ leases: [], bots: { 'bot-a': { waitingFor: 'user-idle' } } })
+    assert.equal(activeIntervals.size, 1, 'computer waitingFor user-idle arms 2s idleTimer')
+    const [entry] = activeIntervals.values()
+    assert.equal(entry.ms, 2000)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(idleReads, 1, 'transitioning to active sampling must push an immediate idle sample')
+    assert.deepEqual(rpcCalls, [['computer-user-active', { idleSeconds: 7 }]])
+
+    // Tick the interval and verify subsequent idle sample is read and posted.
+    entry.fn()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(idleReads, 2)
+    assert.deepEqual(rpcCalls, [
+      ['computer-user-active', { idleSeconds: 7 }],
+      ['computer-user-active', { idleSeconds: 7 }],
+    ])
+
+    // Clearing waitingFor disarms the 2s timer immediately.
+    store.computer.set({ leases: [], bots: {} })
+    assert.equal(activeIntervals.size, 0, 'clearing waitingFor disarms idleTimer')
+
+    // Roster granting foreground control arms the 2s timer and pushes an immediate sample.
+    store.roster.set({
+      ...indexRoster({
+        revision: 2,
+        computer: { enabled: true, bots: { 'bot-a': { level: 'foreground' } } },
+        bots: [{ id: 'bot-a', name: 'Alpha', sessionId: 'bot-a', parts: ['bot-a'] }],
+        rooms: [],
+      }),
+      ready: true,
+    })
+    assert.equal(activeIntervals.size, 1, 'foreground level in roster arms idleTimer')
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(idleReads, 3, 're-arming on foreground level must push an immediate idle sample')
+    assert.equal(rpcCalls.length, 3)
+
+    // Subsequent roster update while already armed must NOT re-arm or emit a redundant immediate sample.
+    store.roster.set({
+      ...indexRoster({
+        revision: 3,
+        computer: { enabled: true, bots: { 'bot-a': { level: 'full' } } },
+        bots: [{ id: 'bot-a', name: 'Alpha', sessionId: 'bot-a', parts: ['bot-a'] }],
+        rooms: [],
+      }),
+      ready: true,
+    })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(activeIntervals.size, 1)
+    assert.equal(idleReads, 3)
+
+    // Disabling computer in roster disarms the timer.
+    store.roster.set({
+      ...indexRoster({
+        revision: 4,
+        computer: { enabled: false, bots: { 'bot-a': { level: 'foreground' } } },
+        bots: [{ id: 'bot-a', name: 'Alpha', sessionId: 'bot-a', parts: ['bot-a'] }],
+        rooms: [],
+      }),
+      ready: true,
+    })
+    assert.equal(activeIntervals.size, 0, 'disabling computer disarms idleTimer')
+  } finally {
+    stopComputer()
+    globalThis.setInterval = origSetInterval
+    globalThis.clearInterval = origClearInterval
+  }
+  assert.equal(activeIntervals.size, 0)
+})
+
+test('startComputerBridge suppresses stale computer-user-active RPC when disabled or unneeded mid-idleSeconds await', async () => {
+  const storage = makeStorage()
+  const store = createTeamStore({ storage })
+  const setRoster = (revision, computer) => {
+    store.roster.set({
+      ...indexRoster({
+        revision,
+        computer,
+        bots: [{ id: 'bot-a', name: 'Alpha', sessionId: 'bot-a', parts: ['bot-a'] }],
+        rooms: [],
+      }),
+      ready: true,
+    })
+  }
+  setRoster(1, { enabled: false, bots: { 'bot-a': { level: 'foreground' } } })
+  store.computer.set({ leases: [], bots: {} })
+
+  const activeIntervals = new Map()
+  let intervalSeq = 0
+  const origSetInterval = globalThis.setInterval
+  const origClearInterval = globalThis.clearInterval
+  globalThis.setInterval = (fn, ms) => {
+    const id = ++intervalSeq
+    activeIntervals.set(id, { fn, ms })
+    return id
+  }
+  globalThis.clearInterval = (id) => {
+    activeIntervals.delete(id)
+  }
+
+  const pendingReads = []
+  const rpcCalls = []
+  const stopComputer = startComputerBridge({
+    call: async (name, body) => {
+      rpcCalls.push([name, body])
+      return {}
+    },
+    store,
+    appComputer: {
+      idleSeconds: () => new Promise((resolve) => { pendingReads.push(resolve) }),
+    },
+  })
+
+  try {
+    // 1. Enabling computer control immediately starts an idleSeconds() sample; disabling before it
+    // resolves must suppress the stale computer-user-active RPC.
+    assert.equal(pendingReads.length, 0)
+    setRoster(2, { enabled: true, bots: { 'bot-a': { level: 'foreground' } } })
+    assert.equal(activeIntervals.size, 1)
+    assert.equal(pendingReads.length, 1, 'enabling computer control must trigger immediate idleSeconds() read')
+
+    setRoster(3, { enabled: false, bots: { 'bot-a': { level: 'foreground' } } })
+    assert.equal(activeIntervals.size, 0)
+    pendingReads.shift()(12)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(rpcCalls, [], 'stale sample resolved after computer.enabled became false must not emit RPC')
+
+    // 2. Entering user-idle wait starts an immediate sample; clearing waitingFor before it resolves
+    // (needsIdleSample -> false) must also suppress the stale RPC.
+    setRoster(4, { enabled: true, bots: { 'bot-a': { level: 'observe' } } })
+    assert.equal(pendingReads.length, 0)
+    store.computer.set({ leases: [], bots: { 'bot-a': { waitingFor: 'user-idle' } } })
+    assert.equal(pendingReads.length, 1)
+
+    store.computer.set({ leases: [], bots: {} })
+    assert.equal(activeIntervals.size, 0)
+    pendingReads.shift()(3)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(rpcCalls, [], 'stale sample resolved after needsIdleSample became false must not emit RPC')
+
+    // 3. Disabling and quickly re-enabling before the pre-disable sample resolves drops the older
+    // sample and only reports the fresh post-enable sample.
+    setRoster(5, { enabled: true, bots: { 'bot-a': { level: 'foreground' } } })
+    assert.equal(pendingReads.length, 1)
+    const staleResolve = pendingReads.shift()
+    setRoster(6, { enabled: false, bots: { 'bot-a': { level: 'foreground' } } })
+    setRoster(7, { enabled: true, bots: { 'bot-a': { level: 'foreground' } } })
+    assert.equal(pendingReads.length, 1)
+    const freshResolve = pendingReads.shift()
+
+    staleResolve(99)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(rpcCalls, [], 'pre-disable reading must not overwrite after re-enable')
+
+    freshResolve(1)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(rpcCalls, [['computer-user-active', { idleSeconds: 1 }]])
+  } finally {
+    stopComputer()
+    globalThis.setInterval = origSetInterval
+    globalThis.clearInterval = origClearInterval
+  }
+  assert.equal(activeIntervals.size, 0)
 })

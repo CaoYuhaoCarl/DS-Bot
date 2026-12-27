@@ -476,6 +476,41 @@ export function createTeam({ onPluginsChange } = {}) {
     const snap = roster.getSnapshot?.()
     return snap?.byId?.[sid]?.id ?? snap?.roomsById?.[sid]?.id ?? roomOfMemberSession(snap, sid)?.id ?? sid
   }
+  const migrateSavedWorkspaceMap = () => {
+    if (savedWorkspaceBySession.size === 0) return
+    const snap = roster.getSnapshot?.()
+    if (!snap || ((snap.rooms?.length ?? 0) === 0 && (snap.bots?.length ?? 0) === 0)) return
+    const legacy = []
+    for (const [key, entry] of savedWorkspaceBySession.entries()) {
+      const target = workspaceScopeKey(key)
+      if (target && target !== key) legacy.push([key, target, entry])
+    }
+    if (legacy.length === 0) return
+    for (const [key, target, entry] of legacy) {
+      const existing = savedWorkspaceBySession.get(target)
+      if (!existing) {
+        savedWorkspaceBySession.set(target, {
+          tabs: [...entry.tabs],
+          tab: entry.tab,
+          previews: { ...entry.previews },
+        })
+      } else {
+        const mergedTabs = [...existing.tabs]
+        const mergedPreviews = { ...existing.previews }
+        for (const id of entry.tabs) {
+          if (!mergedTabs.includes(id)) mergedTabs.push(id)
+          if (!mergedPreviews[id] && entry.previews?.[id]) mergedPreviews[id] = entry.previews[id]
+        }
+        savedWorkspaceBySession.set(target, {
+          tabs: mergedTabs,
+          tab: existing.tab ?? entry.tab ?? null,
+          previews: mergedPreviews,
+        })
+      }
+      savedWorkspaceBySession.delete(key)
+    }
+    persistSavedWorkspaceMap()
+  }
   const saveSessionWorkspace = (sid, panel) => {
     const key = workspaceScopeKey(sid)
     if (!key) return
@@ -1231,6 +1266,7 @@ export function createTeam({ onPluginsChange } = {}) {
   // Running and the tool at work come with the team's state; the plugin reads them from
   // DSH's Session status and its own tool cells.
   roster.subscribe(followWork)
+  roster.subscribe(migrateSavedWorkspaceMap)
   work.subscribe(followWork)
   shown.subscribe(syncHistory)
   ui.subscribe(syncHistory)
