@@ -81,6 +81,16 @@ export function install(rt) {
   const requests = new Map()
   const roomRequests = new Map()
   const roomKey = room => room?.id ?? room
+  rt.onAdopted?.(() => {
+    for (const [botId, request] of requests) {
+      const live = rt.botOf?.(botId)
+      if (live === undefined) requests.delete(botId)
+      else request.applied = live.permission
+    }
+    for (const key of roomRequests.keys()) {
+      if (typeof key === 'string' && rt.roomOf?.(key) === undefined) roomRequests.delete(key)
+    }
+  })
 
   async function setPermission(bot, name, prepareOnly = false) {
     const botId = bot.id
@@ -155,13 +165,12 @@ export function install(rt) {
           for (const id of current.keys()) {
             const entry = ready.get(id)
             if (entry.write === undefined) continue
-            applied.push(entry)
             try {
               entry.write(wanted, false)
+              applied.push(entry)
             } catch (error) {
               if (!entry.group) throw error
               rt.warn('ds-bot: permission for %s in a group not applied: %s', target.name, error)
-              applied.pop()
             }
           }
         } catch (error) {
@@ -193,7 +202,7 @@ export function install(rt) {
       return { refresh, apply, dispose }
     }
     // Only the non-staged edit can write after yielding; preserve newer room requests there.
-    const groupRequests = new Map(groupSessions().map(id => [id, roomRequests.get(roomKey(roomOfSession(id)))]))
+    const roomRequestsAtStart = new Map(roomRequests)
     // The preset is written before its first await: a request still being applied
     // then reads the one asked for last.
     cancelReviews()
@@ -201,15 +210,13 @@ export function install(rt) {
     // The preset for one Session is read once its agent resolves: undefined once a
     // newer request exists, so a superseded request writes no more Sessions — every
     // Session the Bot has ends at the value the newest request actually applied.
-    const applyTo = (sessionId, room = roomOfSession(sessionId)) => {
-      const groupRequest = groupRequests.get(sessionId)
-      return setPreset(sessionId, () => {
-        const liveRoom = room === undefined ? undefined : (room.id === undefined ? room : rt.roomOf?.(room.id) ?? room)
-        return request.seq === mine
-          && (!liveRoom || (!liveRoom.permission && roomRequests.get(roomKey(liveRoom)) === groupRequest))
-          ? currentBot().permission : undefined
-      }, true)
-    }
+    const applyTo = (sessionId, room = roomOfSession(sessionId)) => setPreset(sessionId, () => {
+      const liveRoom = room === undefined ? undefined : (room.id === undefined ? room : rt.roomOf?.(room.id) ?? room)
+      const liveKey = liveRoom === undefined ? undefined : roomKey(liveRoom)
+      return request.seq === mine
+        && (!liveRoom || (!liveRoom.permission && roomRequests.get(liveKey) === roomRequestsAtStart.get(liveKey)))
+        ? currentBot().permission : undefined
+    }, true)
     const groups = async (warnFail) => {
       for (const sessionId of groupSessions()) {
         if (request.seq !== mine) break
@@ -293,7 +300,8 @@ export function install(rt) {
       for (const task of activeTasksOf(bot)) {
         if (roomRequests.get(key) !== request) break
         if (task.roomId !== room.id) continue
-        const requested = wanted ?? bot.permission ?? service.catalog().defaultPreset
+        const liveBot = rt.botOf?.(botId) ?? bot
+        const requested = currentRoom().permission ?? liveBot.permission ?? service.catalog().defaultPreset
         const requestedPreset = requested === 'review' ? 'workspace-write' : requested
         const launchPreset = rt.localAgentLaunchPreset?.(task.sessionId)
         // The adapter records the mode the live CLI actually opened with, including
@@ -502,7 +510,8 @@ export function install(rt) {
   }
 
   const forgetBotPermissions = botId => requests.delete(botId)
+  const forgetRoomPermissions = roomId => roomRequests.delete(roomId)
 
   const prepareBotPermission = (bot, name) => setPermission(bot, name, true)
-  Object.assign(rt, { permissionCatalog, applyPermission, setPermission, prepareBotPermission, cleanRoomPermission, setRoomPermission, forgetBotPermissions, applyReviewPolicy, isFullAccessSession })
+  Object.assign(rt, { permissionCatalog, applyPermission, setPermission, prepareBotPermission, cleanRoomPermission, setRoomPermission, forgetBotPermissions, forgetRoomPermissions, applyReviewPolicy, isFullAccessSession })
 }

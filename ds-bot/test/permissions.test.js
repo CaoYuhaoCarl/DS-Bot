@@ -9,6 +9,7 @@ function runtime({ presets = true, auto = false, fail = false, hold = false, mor
   const writes = []
   const releases = []
   const bots = {}
+  const adoptListeners = new Set()
   const control = { fail }
   const names = [...Object.keys(PRESETS), ...more]
   const service = {
@@ -25,10 +26,12 @@ function runtime({ presets = true, auto = false, fail = false, hold = false, mor
     groupOwners: new Map(),
     roomOf: () => undefined,
     botOf: id => bots[id],
+    onAdopted: (listener) => { adoptListeners.add(listener); return () => adoptListeners.delete(listener) },
     resolveAgent: sessionId => (hold ? new Promise((resolve, reject) => releases.push({ sessionId, resolve, reject })) : Promise.resolve({ session: sessionId })),
     warn() {},
   }
   install(rt)
+  const fireAdopted = () => { for (const listener of adoptListeners) listener() }
   // With `hold`, every Session's agent resolves only when its index here is settled,
   // so an earlier request can be made to apply after a later one.
   const settle = async (index) => {
@@ -49,7 +52,7 @@ function runtime({ presets = true, auto = false, fail = false, hold = false, mor
     resolve({ session: sessionId })
     await new Promise(done => setImmediate(done))
   }
-  return { rt, writes, releases, bots, settle, settleAt, drop, control }
+  return { rt, writes, releases, bots, settle, settleAt, drop, control, fireAdopted }
 }
 
 test('a Bot\'s preset is set on its chat and its group Sessions', async () => {
@@ -306,4 +309,97 @@ test('overlapping setRoomPermission calls supersede cleanly when store replaces 
 
   assert.equal(liveRoom.permission, 'danger-full-access')
   assert.deepEqual(writes, ['s1=danger-full-access', 's2=danger-full-access'])
+})
+
+test('onAdopted reconciles request.applied so partial rollback never escalates a tightened Bot (#2561)', async () => {
+  const { rt, writes, bots, releases, settle, control, fireAdopted } = runtime({ hold: true, more: ['read-only'] })
+  const oldBot = { id: 'b1', name: 'Ada', permission: 'danger-full-access', tasks: [{ id: 't1', sessionId: 'b1-task', status: 'running', segments: [] }] }
+  bots.b1 = oldBot
+  rt.groupSessionsOf = () => []
+
+  const prepared = await rt.prepareBotPermission(oldBot, 'workspace-write')
+  const refreshing = prepared.refresh()
+  assert.equal(releases.length, 1)
+
+  // External adopt tightens b1 to read-only while prepare is in flight.
+  bots.b1 = { id: 'b1', name: 'Ada', permission: 'read-only', tasks: [{ id: 't1', sessionId: 'b1-task', status: 'running', segments: [] }] }
+  fireAdopted()
+
+  while (releases.length) await settle(0)
+  await refreshing
+
+  // b1-chat writes workspace-write, then b1-task fails: rollback must restore b1-chat to read-only, never danger-full-access.
+  control.fail = session => session === 'b1-task'
+  assert.throws(() => prepared.apply(bots.b1), /rejected/)
+  prepared.dispose()
+
+  assert.equal(bots.b1.permission, 'read-only')
+  assert.deepEqual(writes, ['b1-chat=workspace-write', 'b1-chat=read-only'])
+
+  // Single failing session must not receive a bogus rollback write onto itself.
+  writes.length = 0
+  bots.b1 = { id: 'b1', name: 'Ada', permission: 'read-only', tasks: [] }
+  fireAdopted()
+  control.fail = false
+  const prepared2 = await rt.prepareBotPermission(bots.b1, 'workspace-write')
+  const refreshing2 = prepared2.refresh()
+  while (releases.length) await settle(0)
+  await refreshing2
+  control.fail = session => session === 'b1-chat'
+  assert.throws(() => prepared2.apply(bots.b1), /rejected/)
+  prepared2.dispose()
+  assert.deepEqual(writes, [])
+})
+
+test('setRoomPermission computes local-agent CLI restart from live adopted room permission and forgetRoomPermissions cleans up (#2561)', async () => {
+  const { rt, writes, bots, releases, settle } = runtime({ hold: true, more: ['read-only'] })
+  const closed = []
+  rt.closeLocalAgentSession = async (sid) => { closed.push(sid) }
+  rt.localAgentLaunchPreset = sid => (sid === 't1-sid' ? 'workspace-write' : undefined)
+  bots.b1 = { id: 'b1', name: 'Ada', tasks: [{ id: 't1', sessionId: 't1-sid', roomId: 'r1', status: 'running' }] }
+  let liveRoom = { id: 'r1', name: 'Ops', members: ['b1'], sessions: { b1: 'g1' } }
+  rt.roomOf = id => (id === 'r1' ? liveRoom : undefined)
+
+  const running = rt.setRoomPermission(liveRoom, 'workspace-write')
+  assert.equal(releases.length, 1) // awaiting g1
+  // Simulate store.adopt() narrowing room permission to read-only before task loop runs.
+  liveRoom = { id: 'r1', name: 'Ops', permission: 'read-only', members: ['b1'], sessions: { b1: 'g1' } }
+  await settle(0) // finishes g1, starts t1-sid
+  assert.equal(releases.length, 1)
+  await settle(0) // finishes t1-sid
+  await running
+
+  assert.deepEqual(writes, ['g1=read-only', 't1-sid=read-only'])
+  assert.ok(closed.includes('t1-sid'), 'task CLI launched with workspace-write must restart when adopted room narrowed to read-only')
+  assert.equal(rt.forgetRoomPermissions('r1'), true)
+  assert.equal(rt.forgetRoomPermissions('r1'), false)
+})
+
+test('non-staged setPermission reaches group tasks added after start in a previously cleared room (#2561)', async () => {
+  const { rt, writes, bots, releases, settle } = runtime({ hold: true, more: ['read-only'] })
+  const room = { id: 'r1', name: 'Ops', members: ['b1'], sessions: { b1: 'b1-group' } }
+  bots.b1 = { id: 'b1', name: 'Ada', tasks: [] }
+  rt.roomOf = id => (id === 'r1' ? room : undefined)
+  rt.groupOwners = new Map([['b1-group', { roomId: 'r1', botId: 'b1' }]])
+  rt.taskOwners = new Map()
+
+  // Seed roomRequests.get('r1') with a cleared room permission.
+  const p1 = rt.setRoomPermission(room, 'workspace-write')
+  while (releases.length) await settle(0)
+  await p1
+  const p2 = rt.setRoomPermission(room, null)
+  while (releases.length) await settle(0)
+  await p2
+  writes.length = 0
+
+  // Start non-staged setPermission; while awaiting own chat, adopt adds an active group task in r1.
+  const updating = rt.setPermission(bots.b1, 'read-only', false)
+  assert.equal(releases.length, 1)
+  bots.b1 = { id: 'b1', name: 'Ada', permission: 'read-only', tasks: [{ id: 't2', sessionId: 'b1-task-2', roomId: 'r1', status: 'running' }] }
+  rt.taskOwners.set('b1-task-2', { botId: 'b1', taskId: 't2', roomId: 'r1' })
+
+  while (releases.length) await settle(0)
+  await updating
+
+  assert.deepEqual(writes, ['b1-chat=read-only', 'b1-group=read-only', 'b1-task-2=read-only'])
 })

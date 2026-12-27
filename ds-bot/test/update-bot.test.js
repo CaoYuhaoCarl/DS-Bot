@@ -243,3 +243,48 @@ test('update-bot still rejects with Unknown Bot and never resurrects a Bot delet
   assert.equal(state().bots.b2?.permission, undefined)
   assert.deepEqual(permissionWrites, [])
 })
+
+test('update-bot re-validates engine switch constraints after store.adopt() mid-update (#2561)', async (t) => {
+  let triggered = false
+  let homeDir
+  const { call, tool, state, home, stop } = start(TEAM, {
+    presets: true,
+    onResolveAgent: async (sessionId) => {
+      if (triggered || sessionId !== 'b2') return
+      triggered = true
+      const onDisk = JSON.parse(readFileSync(join(homeDir, 'state.json'), 'utf8'))
+      onDisk.revision = (onDisk.revision ?? 1) + 1
+      onDisk.bots.b2.model = 'claude/sonnet'
+      writeFileSync(join(homeDir, 'state.json'), JSON.stringify(onDisk))
+      rmSync(join(homeDir, 'state.lock'), { force: true })
+      await rt.refresh()
+    },
+  })
+  homeDir = home
+  t.after(stop)
+  await rt.load()
+  rt.engineOf = ref => (String(ref ?? '').startsWith('claude/') ? 'claude' : 'model')
+  rt.engineOfBot = bot => rt.engineOf(bot.model ?? bot.appliedModel)
+
+  // Non-user Main Bot attempting to set a model while adopt switched b2 onto a local agent must be refused.
+  const mainReply = await tool('update_bot', { bot: 'Writer', name: 'Writer2', model: 'deepseek/v4' }, 'm1')
+  assert.equal(triggered, true)
+  assert.match(mainReply, /Only the user can change what Writer runs on/)
+  assert.equal(state().bots.b2.model, 'claude/sonnet')
+  assert.equal(state().bots.b2.name, 'Writer')
+
+  // User clearing model on a Bot adopted onto a local agent must also be refused before committing.
+  triggered = false
+  const onDisk2 = JSON.parse(readFileSync(join(homeDir, 'state.json'), 'utf8'))
+  onDisk2.revision = (onDisk2.revision ?? 1) + 1
+  onDisk2.bots.b2.model = 'deepseek/v4'
+  writeFileSync(join(homeDir, 'state.json'), JSON.stringify(onDisk2))
+  rmSync(join(homeDir, 'state.lock'), { force: true })
+  await rt.refresh()
+
+  const clearRes = await call('update-bot', { id: 'b2', name: 'Writer3', model: '' })
+  assert.equal(triggered, true)
+  assert.equal(clearRes.ok, false)
+  assert.match(clearRes.error?.message ?? '', /runs on a local agent and keeps a model of it/)
+  assert.equal(state().bots.b2.model, 'claude/sonnet')
+})

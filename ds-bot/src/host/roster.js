@@ -982,12 +982,16 @@ export function install(rt) {
     // What a Bot runs on changes only from its settings, after the user confirmed: every
     // conversation of the Bot starts a new part for it. A Bot without a model runs on the
     // one it last ran on, and one that never ran runs on DS Bot's models.
-    const engineBefore = rt.engineOf === undefined ? undefined : rt.engineOfBot(bot) ?? 'model'
-    if (modelRef === null && engineBefore !== undefined && engineBefore !== 'model') throw new Error(`${bot.name} runs on a local agent and keeps a model of it`)
-    const engineChanged = !!modelRef && engineBefore !== undefined && rt.engineOf(modelRef) !== engineBefore
-    if (engineChanged && actorId !== undefined) throw new Error(`Only the user can change what ${bot.name} runs on, in the Bot's settings`)
-    if (engineChanged && patch.changeEngine !== true) throw new Error(`Changing what ${bot.name} runs on needs a confirmation in the Bot's settings`)
-    const avatar = cleanAvatar(patch.avatar, {
+    const checkEngine = () => {
+      const engineBefore = rt.engineOf === undefined ? undefined : rt.engineOfBot(bot) ?? 'model'
+      if (modelRef === null && engineBefore !== undefined && engineBefore !== 'model') throw new Error(`${bot.name} runs on a local agent and keeps a model of it`)
+      const changed = !!modelRef && engineBefore !== undefined && rt.engineOf(modelRef) !== engineBefore
+      if (changed && actorId !== undefined) throw new Error(`Only the user can change what ${bot.name} runs on, in the Bot's settings`)
+      if (changed && patch.changeEngine !== true) throw new Error(`Changing what ${bot.name} runs on needs a confirmation in the Bot's settings`)
+      return changed
+    }
+    let engineChanged = checkEngine()
+    let avatar = cleanAvatar(patch.avatar, {
       previousImage: bot.avatar?.image,
       engine: engineChanged ? rt.localAgentBadge?.(modelRef) : undefined,
     })
@@ -1039,6 +1043,11 @@ export function install(rt) {
         currentBot()
         checkAccess()
         checkName()
+        engineChanged = checkEngine()
+        avatar = cleanAvatar(patch.avatar, {
+          previousImage: bot.avatar?.image,
+          engine: engineChanged ? rt.localAgentBadge?.(modelRef) : undefined,
+        })
         if ((patch.section !== undefined || patch.sectionId !== undefined) && id !== state.mainBotIds[0]) {
           resolveSectionInput({ section: patch.section, sectionId: patch.sectionId }, { allowCreate: false })
         }
@@ -2105,6 +2114,7 @@ export function install(rt) {
       }
       rt.roomInbox.delete(room.id)
       rt.dropGroupLines(room.id)
+      rt.forgetRoomPermissions?.(room.id)
       for (const entry of [...roomDeleteHooks]) noteCleanups.push(Promise.resolve().then(() => entry.hook(room.id)))
       await Promise.allSettled(noteCleanups)
       await rt.purgeRemovedRoomTombstones?.().catch(error => rt.warn('ds-bot: could not purge room vault history: %s', error?.code ?? error?.name))
