@@ -313,7 +313,7 @@ export function installTidy(rt, memory) {
     const auxBudget = tidyBudgetFor(usable)
     const keeperBudget = tidyBudgetFor(keeperUsable)
     const auxiliaryTrimmed = !expiredOnly && auxBudget < keeperBudget
-    const auxiliaryExpandedBeyondDefault = !expiredOnly && keeperUsable === undefined && auxBudget > keeperBudget
+    const auxiliaryExpanded = !expiredOnly && auxBudget > keeperBudget
     let useAuxiliary = !expiredOnly && shot === auxiliaryShot
     let { selected, omitted } = selectTidyEntries(open, auxBudget, priorSkipKeys)
     let keeperSelection
@@ -328,7 +328,7 @@ export function installTidy(rt, memory) {
       if (reselected.selected.length > selected.length) {
         keeperSelection = reselected
       }
-    } else if (auxiliaryExpandedBeyondDefault && selected.length >= minEntries) {
+    } else if (auxiliaryExpanded && selected.length >= minEntries) {
       const reselected = selectTidyEntries(open, keeperBudget, priorSkipKeys)
       if (reselected.selected.length !== selected.length) {
         if (reselected.selected.length >= minEntries) keeperSelection = reselected
