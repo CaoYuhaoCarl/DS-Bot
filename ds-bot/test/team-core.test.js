@@ -1850,6 +1850,65 @@ test('team-core feed reconnect replaying a closed reply already synced via noteT
   assert.equal(store.botCompletions.getSnapshot()['dm-a'], true)
 })
 
+test('noteTurnFacts racing ahead of /feed while a DM is covered still lights unread dot and completionUnread', (t) => {
+  const storage = makeStorage()
+  const store = createTeamStore({ storage })
+  store.roster.set(indexRoster({
+    revision: 1,
+    bots: [
+      { id: 'a', sessionId: 'dm-a', name: 'Alpha' },
+      { id: 'b', sessionId: 'dm-b', name: 'Beta' },
+    ],
+    rooms: [],
+  }))
+  const sessionStore = createSessionStore({ store })
+  const feed = createFeedController({
+    store,
+    sessionStore,
+    openFeed: () => () => {},
+  })
+  t.after(watchBotCompletions({
+    roster: store.roster,
+    sessions: sessionStore.sessions,
+    statuses: sessionStore.status,
+    unread: store.botCompletions,
+    ui: store.ui,
+    onReconcile: sessionStore.onOutlineReconcile,
+  }))
+
+  // 1. User views dm-a and reads an intermediate progress reply on turn 1.
+  sessionStore.show('dm-a')
+  feed.onFeed('message', { sessionId: 'dm-a', item: { kind: 'bot', turn: 1, seq: 11, text: 'Checking' } })
+  assert.equal(store.botCompletions.getSnapshot()['dm-a'], undefined)
+
+  // 2. User opens Inbox (covering dm-a while SessionTranscript stays mounted); turn 1 finishes
+  //    and noteTurnFacts arrives before /feed delivers seq 20.
+  store.ui.set(state => ({ ...state, inbox: true }))
+  sessionStore.noteTurnFacts('dm-a', {
+    turns: new Map([[1, { turn: 1, status: 'closed', start: { seq: 10 }, end: { seq: 21 } }]]),
+    closingReplies: new Map([[1, 'Done']]),
+  })
+  assert.equal(store.botCompletions.getSnapshot()['dm-a'], true, 'closing reply via noteTurnFacts while covered must light unread dot')
+  assert.equal(sessionStore.status.getSnapshot().get('dm-a')?.completionUnread, true, 'closing reply via noteTurnFacts while covered must set completionUnread')
+
+  // 3. /feed subsequently delivering numbered seq 20 keeps unread active rather than suppressing it.
+  feed.onFeed('message', { sessionId: 'dm-a', item: { kind: 'bot', turn: 1, seq: 20, text: 'Done' } })
+  assert.equal(store.botCompletions.getSnapshot()['dm-a'], true)
+  assert.equal(sessionStore.status.getSnapshot().get('dm-a')?.completionUnread, true)
+
+  // 4. Closing Inbox makes dm-a visibly active, marking turn 1 read and promoting its end.seq watermark
+  //    so switching to dm-b and replaying seq 20/21 stays read.
+  store.ui.set(state => ({ ...state, inbox: false }))
+  sessionStore.setStatus('dm-a', { completionUnread: false })
+  assert.equal(store.botCompletions.getSnapshot()['dm-a'], undefined)
+  sessionStore.noteTurnFacts('dm-a', null)
+  sessionStore.show('dm-b')
+  feed.onFeed('message', { sessionId: 'dm-a', item: { kind: 'bot', turn: 1, seq: 20, block: 1, text: 'Done' } })
+  assert.equal(store.botCompletions.getSnapshot()['dm-a'], undefined)
+  feed.onFeed('message', { sessionId: 'dm-a', item: { kind: 'bot', seq: 21, text: 'Done' } })
+  assert.equal(store.botCompletions.getSnapshot()['dm-a'], undefined)
+})
+
 test('startComputerBridge syncIdle arms 2s idleTimer only while enabled and needsIdleSample is true', async () => {
   const storage = makeStorage()
   const store = createTeamStore({ storage })
